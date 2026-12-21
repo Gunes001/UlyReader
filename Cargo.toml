@@ -1,0 +1,98 @@
+[workspace]
+members = [
+    ".",
+    "crates/uly-core",
+    "crates/uly-format-api",
+    "crates/formats/epub",
+    "crates/formats/markdown",
+    "crates/formats/txt",
+    "crates/formats/pdf",
+    "crates/formats/mobi",
+    "crates/formats/azw3",
+    "crates/formats/doc",
+    "crates/formats/wps",
+    "crates/word-convert",
+]
+default-members = [
+    ".",
+    "crates/uly-core",
+    "crates/uly-format-api",
+    "crates/formats/epub",
+    "crates/formats/markdown",
+    "crates/formats/txt",
+    "crates/formats/pdf",
+    "crates/formats/mobi",
+    "crates/formats/azw3",
+    "crates/formats/doc",
+    "crates/formats/wps",
+    "crates/word-convert",
+]
+resolver = "2"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+roxmltree = "0.21"
+percent-encoding = "2"
+encoding_rs = "0.8"
+regex = "1"
+pulldown-cmark = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+objc2 = "0.6"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-pdf-kit = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-core-foundation = "0.3.2"
+uly-core = { path = "crates/uly-core" }
+uly-format-api = { path = "crates/uly-format-api" }
+
+[package]
+name = "ulyreader"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "UlyReader — a quiet, single-page EPUB reader for macOS"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "ulyreader"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ulyreader"
+path = "src/main.rs"
+
+[dependencies]
+wry = "0.58"
+tao = "0.38"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+roxmltree = { workspace = true }
+ammonia = "4.2"
+lol_html = "3"
+image = { workspace = true }
+rfd = "0.15"
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-core-graphics = { workspace = true }
+objc2-core-foundation = { workspace = true }
+objc2-web-kit = "0.3.2"
+block2 = "0.6"
+muda = "0.22"
+uly-core = { workspace = true }
+uly-format-api = { workspace = true }
+
+[dev-dependencies]
+zip = { workspace = true }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

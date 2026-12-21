@@ -1,0 +1,14 @@
+# Build outputs
+/target/
+/dist/
+
+# macOS metadata
+.DS_Store
+**/.DS_Store
+
+# Local-only development files (not part of the published source tree)
+/tests/
+/fixtures/
+/docs/
+/examples/
+/prototypes/

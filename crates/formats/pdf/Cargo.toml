@@ -1,0 +1,19 @@
+[package]
+name = "uly-format-pdf"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+uly-core = { workspace = true }
+uly-format-api = { workspace = true }
+image = { workspace = true }
+objc2 = { workspace = true }
+objc2-core-foundation = { workspace = true }
+objc2-core-graphics = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-pdf-kit = { workspace = true }

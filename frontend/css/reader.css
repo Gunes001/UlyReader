@@ -1,0 +1,1011 @@
+/* UlyReader production reader styles. Lives inside the chapter shadow root.
+   Precedence (low -> high): reader.print, reader.base (language-profile
+   defaults), publisher (sanitized book CSS), reader.user (explicit user
+   preferences), reader.ui (pagination safety). For !important declarations
+   the priority reverses, so reader.print still wins when printing and
+   reader.user beats publisher normal/inline styles on screen.
+
+   Editorial color architecture: every color is a reader-owned custom property
+   (--reader-*), populated from the Rust ReadingTheme DTO. No raw colors here;
+   paper grain, edge toning, and shadows are color-mix() tints of the theme's
+   --reader-shadow and --reader-heading-primary roles. */
+
+@layer reader.print, reader.base, publisher, reader.user, reader.ui;
+
+@layer reader.base {
+  .ul-reader {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+    /* The mat beneath the sheet: a slightly deeper tone than the paper so the
+       page separates from the surrounding margin. */
+    background: var(--reader-surface);
+    color: var(--reader-text);
+    font-family: var(--font-serif);
+    text-rendering: optimizeLegibility;
+    transition: background-color 160ms ease, color 160ms ease;
+  }
+
+  .ul-reader ::selection {
+    background: var(--reader-selection);
+    color: var(--reader-heading-primary);
+  }
+
+  /* The visible book page sheet: one centered, aspect-locked paper page
+     resting on the mat-colored reading surface (--reader-surface). The sheet
+     keeps the reading paper color (--reader-background) and adds a faint,
+     CSP-safe paper grain built purely from theme-derived gradients plus soft
+     layered edge shadows for physical sheet depth. Inner margins are applied
+     by positioning .ul-page. */
+  .ul-sheet {
+    position: absolute;
+    box-sizing: border-box;
+    overflow: hidden;
+    isolation: isolate;
+    border-radius: 2px;
+    background-color: var(--reader-background);
+    background-image:
+      /* fine fiber grain (two offset dot lattices) */
+      radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--reader-shadow) 3.5%, transparent) 0 0.45px, transparent 0.55px),
+      radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--reader-heading-primary) 2.5%, transparent) 0 0.45px, transparent 0.55px),
+      /* faint cross-laid fibers */
+      repeating-linear-gradient(112deg, transparent 0 9px, color-mix(in srgb, var(--reader-shadow) 1.8%, transparent) 9px 9.6px, transparent 9.6px 19px),
+      repeating-linear-gradient(22deg, transparent 0 13px, color-mix(in srgb, var(--reader-heading-primary) 1.4%, transparent) 13px 13.5px, transparent 13.5px 27px),
+      /* very subtle edge toning toward the paper corners */
+      radial-gradient(ellipse at 50% 48%, transparent 58%, color-mix(in srgb, var(--reader-shadow) 5%, transparent) 100%);
+    background-size: 5px 7px, 9px 11px, auto, auto, auto;
+    background-position: 0 0, 3px 4px, 0 0, 0 0, 0 0;
+    box-shadow:
+      0 1px 2px color-mix(in srgb, var(--reader-shadow) 22%, transparent),
+      0 5px 12px color-mix(in srgb, var(--reader-shadow) 16%, transparent),
+      0 16px 34px color-mix(in srgb, var(--reader-shadow) 20%, transparent),
+      inset 0 0 0 1px color-mix(in srgb, var(--reader-shadow) 10%, transparent),
+      inset 0 0 28px color-mix(in srgb, var(--reader-shadow) 4%, transparent);
+    transition: background-color 160ms ease, box-shadow 160ms ease;
+  }
+
+  /* Programmatic single-page scroller. Never user-scrollable. */
+  .ul-page {
+    position: absolute;
+    overflow: hidden;
+    box-sizing: border-box;
+    scroll-behavior: auto;
+    overscroll-behavior: none;
+    scrollbar-width: none;
+    outline: none;
+    column-fill: auto;
+  }
+  .ul-page::-webkit-scrollbar { display: none; }
+
+  /* One chapter's normalized content paginated by WebKit's column engine. */
+  .ul-flow {
+    height: 100%;
+    box-sizing: border-box;
+    font-family: var(--font-serif);
+    font-size: var(--font-size);
+    line-height: var(--line-height);
+    font-weight: 400;
+    color: var(--reader-text);
+    text-align: var(--body-align, justify);
+    letter-spacing: var(--letter-spacing, 0);
+    -webkit-hyphens: var(--hyphens, manual);
+    hyphens: var(--hyphens, manual);
+    font-kerning: normal;
+    font-variant-ligatures: common-ligatures;
+    /* Lining figures sit on the baseline like Han characters; oldstyle
+       figures (descending 3/4/5/7/9) clash with CJK text. Tables override
+       to tabular-nums below so columns align. */
+    font-variant-numeric: lining-nums proportional-nums;
+    text-autospace: normal;
+  }
+
+  .ul-flow:lang(zh-Hant),
+  .ul-flow [lang^="zh-Hant"],
+  .ul-flow [lang="zh-TW"],
+  .ul-flow [lang="zh-HK"] {
+    font-family: var(--font-hant);
+  }
+
+  .ul-flow p {
+    margin: 0 0 var(--para-gap);
+    text-indent: var(--indent);
+    line-break: var(--line-break, strict);
+    word-break: normal;
+    overflow-wrap: break-word;
+    widows: 2;
+    orphans: 2;
+    hanging-punctuation: var(--hanging-punctuation, allow-end);
+    /* text-align / font-family / font-size / line-height inherit from .ul-flow so
+       class-qualified publisher rules (e.g. p.center) can still override them. */
+  }
+  .ul-flow p:last-child { margin-bottom: 0; }
+
+  .ul-flow a {
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-color: var(--reader-rule-strong);
+    text-decoration-thickness: 0.055em;
+    text-underline-offset: 0.18em;
+  }
+  .ul-flow a[data-uly-section] { cursor: pointer; }
+  .ul-flow a[data-uly-external] { cursor: default; }
+
+  /* EPUB semantic hints (mapped to data-epub-type by sanitizer). Kept gentle in
+     base; critical noteref/footnote layout is reinforced in reader.ui so
+     publisher CSS cannot break inline note markers. */
+  .ul-flow a[data-epub-type~="noteref"],
+  .ul-flow [data-epub-type~="noteref"],
+  .ul-flow a[data-role~="doc-noteref"],
+  .ul-flow [data-role~="doc-noteref"] {
+    font-size: 0.78em;
+    vertical-align: super;
+    line-height: 0;
+    text-decoration: none;
+    padding: 0 0.12em;
+    white-space: nowrap;
+  }
+  .ul-flow a[data-epub-type~="noteref"],
+  .ul-flow a[data-role~="doc-noteref"] {
+    cursor: pointer;
+  }
+  .ul-flow aside[data-epub-type~="footnote"],
+  .ul-flow aside[data-epub-type~="endnote"],
+  .ul-flow aside[data-epub-type~="rearnote"],
+  .ul-flow section[data-epub-type~="footnote"],
+  .ul-flow section[data-epub-type~="endnote"],
+  .ul-flow section[data-epub-type~="rearnote"],
+  .ul-flow [data-epub-type~="footnote"],
+  .ul-flow [data-epub-type~="endnote"],
+  .ul-flow [data-epub-type~="rearnote"],
+  .ul-flow aside[data-role~="doc-footnote"],
+  .ul-flow aside[data-role~="doc-endnote"],
+  .ul-flow section[data-role~="doc-footnote"],
+  .ul-flow section[data-role~="doc-endnote"],
+  .ul-flow [data-role~="doc-footnote"],
+  .ul-flow [data-role~="doc-endnote"] {
+    font-size: 0.92em;
+    color: var(--reader-secondary);
+    margin: 0.8em 0;
+  }
+  /* Note bodies are reference text, not prose links: keep them quiet like
+     printed endnotes (no underlines). */
+  .ul-flow [data-epub-type~="footnote"] a:not([data-epub-type~="noteref"]),
+  .ul-flow [data-epub-type~="endnote"] a:not([data-epub-type~="noteref"]),
+  .ul-flow [data-epub-type~="rearnote"] a:not([data-epub-type~="noteref"]),
+  .ul-flow [data-role~="doc-footnote"] a:not([data-role~="doc-noteref"]),
+  .ul-flow [data-role~="doc-endnote"] a:not([data-role~="doc-noteref"]),
+  .ul-flow [data-role~="doc-backlink"] {
+    color: inherit;
+    text-decoration: none;
+  }
+  .ul-flow [data-epub-type~="pagebreak"],
+  .ul-flow [data-role~="doc-pagebreak"] {
+    break-before: column;
+  }
+  /* EPUB3 footnote/endnote containers: keep readable but visually secondary. */
+  .ul-flow aside[data-epub-type~="footnote"],
+  .ul-flow aside[data-role~="doc-footnote"],
+  .ul-flow aside[data-epub-type~="endnote"],
+  .ul-flow aside[data-role~="doc-endnote"],
+  .ul-flow section[data-epub-type~="footnotes"],
+  .ul-flow section[data-role~="doc-endnotes"] {
+    margin-top: 1.2em;
+    padding-top: 0.6em;
+  }
+  .ul-flow [data-role~="doc-backlink"] {
+    font-size: 0.85em;
+    margin-inline-start: 0.35em;
+  }
+
+  .ul-flow sup,
+  .ul-flow sub { font-size: 0.68em; line-height: 0; }
+
+  .ul-flow ruby { ruby-position: over; ruby-align: center; }
+
+  /* Editorial hierarchy: size, spacing, and a restrained ink shift carry the
+     structure. Medium (500) headings avoid the shouting of bold; for Songti SC
+     and the bundled regular-only serifs, 500 resolves to the regular face. */
+  .ul-flow h1, .ul-flow h2, .ul-flow h3, .ul-flow h4, .ul-flow h5, .ul-flow h6 {
+    font-family: var(--font-serif);
+    color: var(--reader-heading-secondary);
+    font-weight: 500;
+    text-indent: 0;
+    text-align: start;
+    letter-spacing: 0.018em;
+    break-inside: avoid;
+  }
+  .ul-flow h1 {
+    color: var(--reader-heading-primary);
+    font-size: 1.5em;
+    line-height: 1.4;
+    text-align: center;
+    letter-spacing: 0.06em;
+    margin: 1.6em 0 1.4em;
+  }
+  .ul-flow h2 { font-size: 1.2em; line-height: 1.5; margin: 2.3em 0 0.85em; }
+  .ul-flow h3 { font-size: 1.05em; line-height: 1.55; margin: 1.75em 0 0.6em; }
+  .ul-flow h4, .ul-flow h5, .ul-flow h6 { font-size: 1em; line-height: 1.65; margin: 1.35em 0 0.45em; }
+
+  /* Added by the frontend after sanitized HTML is inserted (WebKit ignores
+     break-after: avoid in multicol). */
+  .ul-flow .ul-keep {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+  }
+  .ul-flow > :first-child,
+  .ul-flow > .ul-keep:first-child { margin-top: 0; }
+  .ul-flow > .ul-keep:first-child > :first-child { margin-top: 0; }
+
+  /* Secondary information: 0.8em = 16px at the default 20px body size. */
+  .ul-flow .byline {
+    margin: -0.35em 0 1.4em;
+    text-align: center;
+    text-indent: 0;
+    font-size: 0.8em;
+    line-height: 1.7;
+    letter-spacing: 0.08em;
+    color: var(--reader-secondary);
+  }
+
+  .ul-flow blockquote {
+    margin: 1em 1.5em 1.1em;
+    padding: 0;
+    font-family: var(--font-kai);
+    font-size: 0.95em;
+    line-height: 1.8;
+    color: var(--reader-text);
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .ul-flow blockquote p { margin-bottom: 0.3em; widows: 2; orphans: 2; }
+  .ul-flow blockquote p:last-child { margin-bottom: 0; }
+  .ul-flow blockquote cite {
+    display: block;
+    margin-top: 0.45em;
+    text-align: right;
+    text-indent: 0;
+    font-style: normal;
+    font-size: 0.84em;
+    letter-spacing: 0.03em;
+    color: var(--reader-secondary);
+  }
+
+  .ul-flow ul, .ul-flow ol { margin: 0.45em 0 0.75em; padding-inline-start: 2.15em; }
+  .ul-flow li { margin: 0 0 0.22em; line-break: var(--line-break, strict); overflow-wrap: break-word; }
+  .ul-flow li > p { text-indent: 0; margin: 0 0 0.25em; }
+  .ul-flow li::marker { color: var(--reader-secondary); }
+
+  .ul-flow hr { border: 0; height: 1.6em; margin: 0; }
+
+  .ul-flow figure {
+    margin: 1.55em 0 1.35em;
+    padding: 0;
+    background: transparent;
+    text-align: center;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+  }
+  .ul-flow figure > :first-child { margin-top: 0; }
+  .ul-flow figure > :last-child { margin-bottom: 0; }
+  /* A PDF page is the fixed-layout paper page itself: it fills the reader
+     sheet edge-to-edge with the sheet carrying the paper shadow and shape,
+     matching the single-sheet reading experience of reflowable books. */
+  .ul-flow figure.uly-pdf-page {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+  /* Pre-paginated EPUB pages use the same edge-to-edge sheet model. */
+  .ul-flow.is-fixed-page > div {
+    margin: 0;
+    padding: 0;
+  }
+  .ul-flow.is-fixed-page img[data-uly-res] {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+    object-fit: contain;
+    cursor: zoom-in;
+  }
+  .ul-flow figure.uly-pdf-page img[data-uly-res] {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+    object-fit: fill !important;
+    cursor: zoom-in;
+  }
+  .ul-flow img, .ul-flow svg, .ul-flow video {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    max-height: calc(var(--page-h, 600px) - 12em);
+    margin: 0 auto;
+    object-fit: contain;
+    break-inside: avoid;
+    background: transparent;
+  }
+  /* Standalone inline illustrations get printed-book breathing room; images
+     inside <figure> already inherit the figure rhythm. */
+  .ul-flow > img,
+  .ul-flow p > img:only-child,
+  .ul-flow div > img:only-child {
+    margin: 1.2em auto;
+  }
+  /* Inline static SVG on fixed pages is part of the publisher canvas: keep its
+     intrinsic ratio and allow the full viewport height. */
+  .ul-flow.is-fixed-page svg {
+    max-width: 100%;
+    max-height: none;
+    height: auto;
+    margin: 0 auto;
+  }
+  /* Normalized images carry their publisher hints and natural dimensions as
+     data attributes. JS sets --uly-w/--uly-h before pagination from column
+     width, page budget (including caption) and devicePixelRatio; the CSS
+     fallback keeps an unhydrated placeholder at a sane 2x-aspecting size. */
+  .ul-flow img[data-uly-res] {
+    width: var(--uly-w, min(100%, calc(var(--uly-nw, 600) * 0.5px)));
+    height: var(--uly-h, auto);
+    max-height: none;
+    opacity: 0;
+    background: transparent;
+    transition: opacity 140ms ease;
+    cursor: zoom-in;
+    -webkit-user-drag: none;
+    user-select: none;
+  }
+  .ul-flow img[data-uly-res].ul-img-loaded { opacity: 1; }
+  .ul-flow img[data-uly-res].ul-img-failed {
+    visibility: hidden;
+    opacity: 0;
+    cursor: default;
+  }
+  .ul-flow figcaption {
+    max-width: 90%;
+    margin: 0.7em auto 0;
+    text-align: center;
+    text-indent: 0;
+    font-size: 0.8em;
+    line-height: 1.7;
+    letter-spacing: 0.02em;
+    color: var(--reader-secondary);
+  }
+
+  /* Print-like image integration. White paper in scanned figures/line art
+     and transparent artwork melt into the reading paper instead of drawing a
+     rectangular box:
+     - Light themes multiply ink into the paper; white paper disappears.
+     - Dark themes invert (preserving hue) and screen: white paper turns black
+       and leaves the dark page untouched, while dark ink becomes light.
+     - Light ink on light paper and dark ink on dark paper are recolored with
+       filters that keep alpha transparent, so no plate or box is needed.
+     Photographs are never filtered or blended. */
+  .ul-flow img[data-uly-media="lineart"],
+  .ul-flow img[data-uly-media="transparent"][data-uly-ink="dark"] {
+    mix-blend-mode: multiply;
+  }
+  .ul-flow img[data-uly-media="transparent"][data-uly-ink="light"] {
+    mix-blend-mode: multiply;
+    filter: invert(1) hue-rotate(180deg);
+  }
+  .ul-flow img[data-uly-media="transparent"][data-uly-mono][data-uly-ink="light"] {
+    filter: invert(1);
+  }
+  .ul-reader[data-theme="dark"] .ul-flow img[data-uly-media="lineart"],
+  .ul-reader[data-theme="dark"] .ul-flow img[data-uly-media="transparent"][data-uly-ink="dark"] {
+    mix-blend-mode: screen;
+    filter: invert(1) hue-rotate(180deg);
+  }
+  .ul-reader[data-theme="dark"] .ul-flow img[data-uly-media="transparent"][data-uly-mono][data-uly-ink="dark"] {
+    filter: invert(1);
+  }
+  .ul-reader[data-theme="dark"] .ul-flow img[data-uly-media="transparent"][data-uly-ink="light"] {
+    mix-blend-mode: normal;
+    filter: none;
+  }
+
+  /* Fullscreen image inspection (inside the shadow root, above the page). */
+  .ul-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 24px;
+    box-sizing: border-box;
+    background: color-mix(in srgb, var(--reader-surface) 96%, transparent);
+    color: var(--reader-text);
+    font-family: var(--font-serif);
+  }
+  .ul-lightbox[hidden] { display: none; }
+  .ul-lightbox-stage {
+    flex: 0 1 auto;
+    max-width: 100%;
+    max-height: 82vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+  .ul-lightbox.is-actual .ul-lightbox-stage {
+    width: 100%;
+    height: 82vh;
+    max-height: 82vh;
+    align-items: flex-start;
+    justify-content: flex-start;
+    overflow: auto;
+  }
+  .ul-lightbox-img {
+    display: block;
+    width: auto;
+    height: auto;
+    max-width: min(92vw, var(--uly-lb-max-w, 100vw));
+    max-height: min(80vh, var(--uly-lb-max-h, 100vh));
+    object-fit: contain;
+    background: var(--reader-media-plate, transparent);
+    border-radius: 1px;
+    box-shadow: 0 8px 30px color-mix(in srgb, var(--reader-shadow) 28%, transparent);
+    -webkit-user-drag: none;
+    user-select: none;
+  }
+  .ul-lightbox.is-actual .ul-lightbox-img {
+    max-width: none;
+    max-height: none;
+    width: var(--uly-lb-actual-w, auto);
+    height: var(--uly-lb-actual-h, auto);
+    margin: auto;
+    box-shadow: none;
+  }
+  .ul-lightbox-close {
+    position: absolute;
+    top: 16px;
+    right: 20px;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1px solid var(--reader-rule-strong);
+    border-radius: 3px;
+    background: transparent;
+    color: var(--reader-text);
+    font-family: inherit;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .ul-lightbox-close:hover { border-color: var(--reader-text); }
+  .ul-lightbox-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    max-width: 88vw;
+    font-size: 12px;
+    color: var(--reader-secondary);
+  }
+  .ul-lightbox-caption {
+    max-width: 55vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ul-lightbox-toggle {
+    flex: none;
+    padding: 4px 10px;
+    border: 1px solid var(--reader-rule-strong);
+    border-radius: 3px;
+    background: transparent;
+    color: var(--reader-text);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .ul-lightbox-toggle:hover { border-color: var(--reader-text); }
+  .ul-lightbox-close:focus-visible,
+  .ul-lightbox-toggle:focus-visible {
+    outline: 2px solid var(--reader-rule-strong);
+    outline-offset: 2px;
+  }
+
+  /* GitHub-style code blocks: left-aligned, soft rounded card, monospace,
+     GitHub-like syntax inks from the reading palette. Always left-aligned so
+     publisher class rules (e.g. centered code blocks) cannot center code. */
+  .ul-flow pre, .ul-flow code, .ul-flow kbd, .ul-flow samp {
+    font-family: var(--font-mono, "SF Mono", "Menlo", "Songti SC", monospace);
+    letter-spacing: 0;
+    font-variant-ligatures: none;
+    -webkit-hyphens: none;
+    hyphens: none;
+  }
+  .ul-flow pre {
+    display: block;
+    box-sizing: border-box;
+    margin: 1em 0;
+    padding: 0.85em 1em;
+    font-size: 0.84em;
+    line-height: 1.58;
+    text-align: left;
+    text-indent: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: normal;
+    tab-size: 4;
+    background: var(--reader-code-background);
+    border: 1px solid var(--reader-code-border);
+    border-radius: 6px;
+    color: var(--reader-code-text);
+    break-inside: avoid;
+    page-break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+  }
+  .ul-flow pre * {
+    text-align: left;
+    text-indent: 0;
+  }
+  .ul-flow pre code {
+    display: block;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: inherit;
+    font-family: inherit;
+    font-size: 1em;
+    line-height: inherit;
+    white-space: inherit;
+    overflow-wrap: inherit;
+    tab-size: inherit;
+  }
+  .ul-flow :not(pre) > code {
+    padding: 0.12em 0.32em;
+    border: 1px solid var(--reader-code-border);
+    border-radius: 4px;
+    background: var(--reader-code-background);
+    color: var(--reader-code-text);
+    font-size: 0.86em;
+    overflow-wrap: anywhere;
+  }
+  .ul-flow pre code { overflow-wrap: anywhere; }
+  .ul-flow kbd {
+    padding: 0.08em 0.32em;
+    border: 1px solid var(--reader-code-border);
+    border-radius: 4px;
+    background: var(--reader-code-background);
+    color: var(--reader-code-text);
+    font-size: 0.82em;
+  }
+  /* Syntax token roles (see frontend/js/code-highlight.js). */
+  .ul-flow .ul-tok-comment { color: var(--reader-code-comment); }
+  .ul-flow .ul-tok-keyword { color: var(--reader-code-keyword); }
+  .ul-flow .ul-tok-string { color: var(--reader-code-string); }
+  .ul-flow .ul-tok-number { color: var(--reader-code-number); }
+  .ul-flow .ul-tok-function { color: var(--reader-code-function); }
+  .ul-flow .ul-tok-tag { color: var(--reader-code-tag); }
+  .ul-flow .ul-tok-variable { color: var(--reader-code-variable); }
+
+  .ul-flow table {
+    width: 100%;
+    max-width: 100%;
+    margin: 0.9em 0;
+    border-collapse: collapse;
+    font-size: 0.88em;
+    line-height: 1.65;
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+  .ul-flow th, .ul-flow td {
+    padding: 0.32em 0.5em;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--reader-rule);
+    text-indent: 0;
+  }
+  .ul-flow th { font-weight: 500; color: var(--reader-heading-secondary); }
+  .ul-flow dt { font-weight: 500; color: var(--reader-heading-secondary); }
+  .ul-flow dd { margin: 0 0 0.5em 2em; }
+
+  /* Latin/digit runs wrapped by main.js: the CJK tracking setting (default
+     0.03em) is for Han rhythm only; Latin words keep their designed spacing.
+     Declared last so it wins over byline/cite/caption tracking too. */
+  .ul-flow .ul-latin { letter-spacing: 0; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ul-reader, .ul-sheet, .ul-flow img[data-uly-res] { transition: none; }
+  }
+}
+
+/* Explicit user preferences. These classes are toggled by main.js from the
+   Rust TypographyPlan override flags (never from language checks). They keep
+   the user's chosen properties authoritative over valid publisher CSS and
+   publisher inline styles; properties the user did NOT set stay with the
+   publisher/profile cascade. */
+@layer reader.user {
+  .ul-flow.ul-user-font,
+  .ul-flow.ul-user-font p,
+  .ul-flow.ul-user-font li,
+  .ul-flow.ul-user-font dt,
+  .ul-flow.ul-user-font dd,
+  .ul-flow.ul-user-font figcaption,
+  .ul-flow.ul-user-font th,
+  .ul-flow.ul-user-font td,
+  .ul-flow.ul-user-font h1,
+  .ul-flow.ul-user-font h2,
+  .ul-flow.ul-user-font h3,
+  .ul-flow.ul-user-font h4,
+  .ul-flow.ul-user-font h5,
+  .ul-flow.ul-user-font h6 {
+    font-family: var(--font-serif) !important;
+  }
+
+  .ul-flow.ul-user-line-height,
+  .ul-flow.ul-user-line-height p,
+  .ul-flow.ul-user-line-height li,
+  .ul-flow.ul-user-line-height dt,
+  .ul-flow.ul-user-line-height dd,
+  .ul-flow.ul-user-line-height blockquote,
+  .ul-flow.ul-user-line-height figcaption,
+  .ul-flow.ul-user-line-height th,
+  .ul-flow.ul-user-line-height td {
+    line-height: var(--line-height) !important;
+  }
+
+  .ul-flow.ul-user-gap p { margin-bottom: var(--para-gap) !important; }
+  .ul-flow.ul-user-gap p:last-child { margin-bottom: 0 !important; }
+
+  .ul-flow.ul-user-indent p:not(li p) { text-indent: var(--indent) !important; }
+
+  .ul-flow.ul-user-align,
+  .ul-flow.ul-user-align p,
+  .ul-flow.ul-user-align li,
+  .ul-flow.ul-user-align dt,
+  .ul-flow.ul-user-align dd,
+  .ul-flow.ul-user-align figcaption {
+    text-align: var(--body-align, start) !important;
+  }
+
+  .ul-flow.ul-user-letter-spacing,
+  .ul-flow.ul-user-letter-spacing p,
+  .ul-flow.ul-user-letter-spacing li,
+  .ul-flow.ul-user-letter-spacing dt,
+  .ul-flow.ul-user-letter-spacing dd,
+  .ul-flow.ul-user-letter-spacing blockquote,
+  .ul-flow.ul-user-letter-spacing figcaption {
+    letter-spacing: var(--letter-spacing, 0) !important;
+  }
+}
+
+@layer reader.ui {
+  /* Geometry/pagination safety: publisher CSS must not break the reading engine. */
+  .ul-reader { position: fixed; inset: 0; overflow: hidden; }
+  .ul-sheet { position: absolute; box-sizing: border-box; overflow: hidden; }
+  .ul-page {
+    position: absolute;
+    overflow: hidden;
+    box-sizing: border-box;
+    column-fill: auto;
+    scroll-behavior: auto;
+    overscroll-behavior: none;
+  }
+  .ul-flow { height: 100%; box-sizing: border-box; }
+  .ul-flow .ul-keep { break-inside: avoid; page-break-inside: avoid; -webkit-column-break-inside: avoid; }
+  .ul-flow img, .ul-flow svg, .ul-flow video { max-width: 100%; height: auto; object-fit: contain; }
+  /* Pre-paginated EPUB pages are scaled in publisher viewport coordinates: the
+     page must not multicol-fragment or let a descendant transform escape the
+     sheet. Publisher layout rules (position/size/transform) stay in the lower
+     publisher layer and can lay out elements inside this canvas. */
+  .ul-flow.is-fixed-page {
+    position: relative;
+    transform-origin: top left;
+    overflow: hidden;
+    column-width: auto;
+    column-count: 1;
+  }
+  .ul-flow.is-fixed-page > .ul-fixed-page-canvas {
+    position: absolute;
+    top: 0;
+    overflow: hidden;
+  }
+  .ul-page.is-fixed-page {
+    column-width: auto !important;
+    column-count: 1 !important;
+    column-gap: 0 !important;
+  }
+  /* Full-page PDF images fill their sheet exactly. EPUB fixed pages keep the
+     reader.base full-bleed default only when the publisher does not size them. */
+  .ul-flow figure.uly-pdf-page img[data-uly-res] {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    object-fit: fill;
+  }
+  .ul-flow figure { break-inside: avoid; page-break-inside: avoid; -webkit-column-break-inside: avoid; }
+  .ul-flow pre { white-space: pre-wrap; overflow-wrap: anywhere; break-inside: avoid; }
+  .ul-lightbox[hidden] { display: none; }
+
+  /* Note markers must stay attached to the annotated text (common EPUB pattern:
+     <sup><a epub:type="noteref">注</a></sup>). Publisher CSS must not turn them
+     into centered/block elements. Some books use a tiny image glyph instead of
+     text; hydration tags those with data-uly-note-ref so they stay inline. */
+  .ul-flow a.duokan-footnote,
+  .ul-flow a[class~="noteref"],
+  .ul-flow [data-uly-note-ref] {
+    display: inline;
+    line-height: 0;
+    text-indent: 0;
+    text-decoration: none;
+    white-space: nowrap;
+    margin: 0;
+    padding: 0;
+  }
+  .ul-flow img[data-uly-note-ref] {
+    width: 1em !important;
+    height: 1em !important;
+    min-width: 0;
+    max-width: none;
+    margin: 0;
+    vertical-align: -0.15em;
+    cursor: default;
+  }
+  .ul-flow .ul-note-number {
+    display: inline;
+    font-size: 0.85em;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    margin-inline-start: 0.05em;
+    vertical-align: -0.05em;
+  }
+  .ul-flow a[data-epub-type~="noteref"],
+  .ul-flow [data-epub-type~="noteref"],
+  .ul-flow a[data-role~="doc-noteref"],
+  .ul-flow [data-role~="doc-noteref"] {
+    display: inline;
+    vertical-align: super;
+    line-height: 0;
+    font-size: 0.78em;
+    text-decoration: none;
+    text-indent: 0;
+    text-align: inherit;
+    margin: 0;
+    padding: 0 0.12em;
+    white-space: nowrap;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  /* Chapter-end notes / citations / backlinks: keep reference text quiet and
+     book-like (no link underlines). This targets semantic note containers and
+     backlinks; normal body hyperlinks remain underlined by reader.base. */
+  .ul-flow aside[data-epub-type~="footnote"] a,
+  .ul-flow aside[data-epub-type~="endnote"] a,
+  .ul-flow aside[data-epub-type~="rearnote"] a,
+  .ul-flow section[data-epub-type~="footnote"] a,
+  .ul-flow section[data-epub-type~="endnote"] a,
+  .ul-flow section[data-epub-type~="rearnote"] a,
+  .ul-flow [data-epub-type~="footnote"] a,
+  .ul-flow [data-epub-type~="endnote"] a,
+  .ul-flow [data-epub-type~="rearnote"] a,
+  .ul-flow aside[data-role~="doc-footnote"] a,
+  .ul-flow aside[data-role~="doc-endnote"] a,
+  .ul-flow section[data-role~="doc-footnote"] a,
+  .ul-flow section[data-role~="doc-endnote"] a,
+  .ul-flow [data-role~="doc-footnote"] a,
+  .ul-flow [data-role~="doc-endnote"] a,
+  .ul-flow a[data-epub-type~="backlink"],
+  .ul-flow a[data-role~="doc-backlink"] {
+    color: inherit;
+    text-decoration: none;
+  }
+}
+
+/* Print: reflow the current chapter into a clean, ink-on-white document
+   instead of the clipped screen page viewport. Theme variables and geometry
+   are set inline by applyTheme()/applyMetrics(), so the print layer overrides
+   them with !important; it is declared first so its important rules win over
+   important rules in reader.base. */
+@layer reader.print {
+  @media print {
+    .ul-reader {
+      --reader-background: white !important;
+      --reader-surface: white !important;
+      --reader-shadow: black !important;
+      --reader-heading-primary: black !important;
+      --reader-heading-secondary: black !important;
+      --reader-text: black !important;
+      --reader-secondary: color-mix(in srgb, black 72%, white) !important;
+      --reader-rule: color-mix(in srgb, black 22%, white) !important;
+      --reader-rule-strong: color-mix(in srgb, black 45%, white) !important;
+      --reader-selection: white !important;
+      --reader-media-plate: white !important;
+      --reader-code-background: color-mix(in srgb, white 96%, black) !important;
+      --reader-code-border: color-mix(in srgb, black 22%, white) !important;
+      --reader-code-text: black !important;
+      --reader-code-comment: color-mix(in srgb, black 60%, white) !important;
+      --reader-code-keyword: color-mix(in srgb, black 82%, white) !important;
+      --reader-code-string: color-mix(in srgb, black 70%, white) !important;
+      --reader-code-number: color-mix(in srgb, black 82%, white) !important;
+      --reader-code-function: color-mix(in srgb, black 78%, white) !important;
+      --reader-code-tag: color-mix(in srgb, black 76%, white) !important;
+      --reader-code-variable: color-mix(in srgb, black 80%, white) !important;
+      position: static !important;
+      inset: auto !important;
+      overflow: visible !important;
+      background: white !important;
+      color: black !important;
+    }
+    .ul-sheet {
+      position: static !important;
+      left: auto !important;
+      top: auto !important;
+      width: auto !important;
+      height: auto !important;
+      overflow: visible !important;
+      border-radius: 0 !important;
+      background-color: white !important;
+      background-image: none !important;
+      box-shadow: none !important;
+    }
+    .ul-page {
+      position: static !important;
+      left: auto !important;
+      top: auto !important;
+      width: auto !important;
+      height: auto !important;
+      overflow: visible !important;
+      column-width: auto !important;
+      column-count: auto !important;
+      column-gap: normal !important;
+    }
+    .ul-flow {
+      width: auto !important;
+      height: auto !important;
+      max-height: none !important;
+      overflow: visible !important;
+      color: black !important;
+    }
+    .ul-flow.is-fixed-page {
+      width: auto !important;
+      height: auto !important;
+      min-height: 9.5in !important;
+      overflow: visible !important;
+      transform: none !important;
+      column-width: auto !important;
+      column-count: auto !important;
+    }
+    .ul-flow img[data-uly-res] {
+      width: auto !important;
+      height: auto !important;
+      max-width: 100% !important;
+      max-height: 7.5in !important;
+      opacity: 1 !important;
+      transition: none !important;
+      cursor: default !important;
+    }
+    .ul-flow img[data-uly-res].ul-img-failed { display: none !important; }
+    .ul-flow.is-fixed-page > .ul-fixed-page-canvas {
+      position: static !important;
+      left: auto !important;
+      top: auto !important;
+      width: auto !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+    .ul-flow figure.uly-pdf-page,
+    .ul-flow.is-fixed-page > div {
+      break-after: page !important;
+      page-break-after: always !important;
+      break-inside: avoid !important;
+      page-break-inside: avoid !important;
+    }
+    .ul-flow.is-fixed-page img[data-uly-res],
+    .ul-flow figure.uly-pdf-page img[data-uly-res] {
+      width: 100% !important;
+      height: 9.5in !important;
+      max-width: 100% !important;
+      max-height: none !important;
+      object-fit: contain !important;
+    }
+    .ul-flow img[data-uly-media] {
+      background: transparent !important;
+      padding: 0 !important;
+      border: 0 !important;
+      border-radius: 0 !important;
+      box-shadow: none !important;
+    }
+    .ul-flow img[data-uly-media="lineart"],
+    .ul-flow img[data-uly-media="transparent"][data-uly-ink="dark"] {
+      mix-blend-mode: multiply !important;
+      filter: none !important;
+    }
+    .ul-flow img[data-uly-media="transparent"][data-uly-ink="light"] {
+      mix-blend-mode: multiply !important;
+      filter: invert(1) hue-rotate(180deg) !important;
+    }
+    .ul-flow img[data-uly-media="transparent"][data-uly-mono][data-uly-ink="light"] {
+      filter: invert(1) !important;
+    }
+    .ul-flow h1, .ul-flow h2, .ul-flow h3, .ul-flow h4, .ul-flow h5, .ul-flow h6 {
+      break-after: avoid !important;
+      page-break-after: avoid !important;
+    }
+    .ul-flow figure, .ul-flow pre, .ul-flow blockquote, .ul-flow table, .ul-flow .ul-keep, .ul-flow img {
+      break-inside: avoid !important;
+      page-break-inside: avoid !important;
+    }
+    .ul-lightbox { display: none !important; }
+  }
+}
+
+/* MathML (EPUB math). Keep minimal so MathML Core handles layout; this block
+   is unlayered so it wins over publisher CSS. */
+.ul-flow math {
+  font-family: "STIX Two Math", "Latin Modern Math", "Cambria Math", "Times New Roman", "Uly Latin Serif", serif;
+  font-size: 1em;
+  line-height: 1.35;
+  color: inherit;
+  max-width: 100%;
+}
+.ul-flow math[display="block"] {
+  display: block;
+  margin: 0.85em 0;
+  text-align: center;
+}
+.ul-flow .d4p_eqn_block {
+  margin: 0.75em 0;
+  text-align: center;
+  text-indent: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.ul-flow .d4p_eqn_inline {
+  white-space: normal;
+}
+.ul-flow .d4p_eqn_inline > math {
+  max-width: 100%;
+}
+
+/* Legacy TeX4ht/DocBook phrase classes used by many converted textbooks
+   (e.g. FCLA): restore the emphasis that their class names encode. */
+.ul-flow .ph.cmbx-12,
+.ul-flow .ph.cmbx-12x-x-120,
+.ul-flow .ph.cmbx-10,
+.ul-flow .ph.cmbx-10x-x-109 {
+  font-weight: 600;
+}
+.ul-flow .ph.cmti-12,
+.ul-flow .ph.cmti-10,
+.ul-flow .ph.cmsl-12,
+.ul-flow .ph.cmsl-10,
+.ul-flow .ph.cmti-12x-x-120 {
+  font-style: italic;
+}
+.ul-flow .ph.cmtt-12,
+.ul-flow .ph.cmtt-10 {
+  font-family: var(--font-mono, "SF Mono", "Menlo", "Songti SC", monospace);
+  font-size: 0.92em;
+  letter-spacing: 0;
+}
+.ul-flow .small-caps {
+  font-variant-caps: small-caps;
+}
+.ul-flow .framebox-c {
+  display: inline-block;
+  padding: 0 0.25em;
+  border: 1px solid var(--reader-rule-strong);
+  border-radius: 2px;
+}

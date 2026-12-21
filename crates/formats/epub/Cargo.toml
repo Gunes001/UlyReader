@@ -1,0 +1,19 @@
+[package]
+name = "uly-format-epub"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+uly-core = { workspace = true }
+uly-format-api = { workspace = true }
+ammonia = "4.2"
+cssparser = "0.38"
+encoding_rs = { workspace = true }
+percent-encoding = { workspace = true }
+roxmltree = { workspace = true }
+zip = { workspace = true }

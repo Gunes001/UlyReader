@@ -1,0 +1,15 @@
+[package]
+name = "uly-format-wps"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+uly-core = { workspace = true }
+uly-format-api = { workspace = true }
+uly-word-convert = { path = "../../word-convert" }
+zip = { workspace = true }

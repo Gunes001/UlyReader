@@ -1,0 +1,11 @@
+[package]
+name = "uly-format-api"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+uly-core = { path = "../uly-core" }
