@@ -1,5 +1,7 @@
 # UlyReader
 
+中文 | [English](README_EN.md)
+
 一个安静、克制的 macOS 单页电子书阅读器，使用 Rust 编写原生宿主（`tao` + `wry` / WKWebView），专注于中文长文阅读体验与精致的书籍排版。
 
 支持 EPUB、Markdown、TXT、PDF、MOBI、AZW3、Word（DOCX）和 WPS 文档，并内置开源中文字体、多种阅读主题与 EPUB3 清洗导出能力。
