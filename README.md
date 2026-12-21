@@ -135,6 +135,8 @@ ulyreader settings --reset                      # 恢复默认设置
 .
 ├── Cargo.toml                  # workspace 与宿主 crate 配置
 ├── Cargo.lock
+├── LICENSE-MIT, LICENSE-APACHE # 项目双许可协议
+├── THIRD_PARTY_NOTICES.md      # 第三方字体与 Rust 依赖许可声明
 ├── src/                        # Rust 宿主程序
 │   ├── main.rs, lib.rs
 │   ├── cli.rs                  # 命令行入口与子命令
@@ -174,14 +176,15 @@ ulyreader settings --reset                      # 恢复默认设置
 
 应用默认使用 macOS 系统字体宋体-简（Songti SC）与内置西文字体 Source Serif 4，并内置以下开源字体作为后备或可选字体：
 
-| 字体 | 来源 | 许可 |
-| --- | --- | --- |
-| 思源宋体 CN Regular（Source Han Serif CN） | [adobe-fonts/source-han-serif](https://github.com/adobe-fonts/source-han-serif) | SIL Open Font License 1.1 |
-| 霞鹜文楷屏幕阅读版（LXGW WenKai Screen） | [lxgw/LxgwWenKai-Screen](https://github.com/lxgw/LxgwWenKai-Screen) | SIL Open Font License 1.1 |
-| Source Serif 4 | [adobe-fonts/source-serif](https://github.com/adobe-fonts/source-serif) | SIL Open Font License 1.1 |
+| 字体 | 来源 | 许可 | 许可文件 |
+| --- | --- | --- | --- |
+| 思源宋体 CN Regular（Source Han Serif CN） | [adobe-fonts/source-han-serif](https://github.com/adobe-fonts/source-han-serif) | SIL Open Font License 1.1 | `frontend/fonts/LICENSE-SourceHanSerif-OFL.txt` |
+| 霞鹜文楷屏幕阅读版（LXGW WenKai Screen） | [lxgw/LxgwWenKai-Screen](https://github.com/lxgw/LxgwWenKai-Screen) | SIL Open Font License 1.1 | `frontend/fonts/LICENSE-LXGWWenKai-OFL.txt` |
+| Source Serif 4 | [adobe-fonts/source-serif](https://github.com/adobe-fonts/source-serif) | SIL Open Font License 1.1 | `frontend/fonts/LICENSE-SourceSerif4-OFL.txt` |
 
-字体许可全文位于 `frontend/fonts/LICENSE-*.txt`。
+本项目使用的全部第三方字体与 Rust 依赖的版权声明、许可协议及来源均记录在 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 中。
 
 ## 许可证
 
-本项目采用 MIT 或 Apache-2.0 双许可协议，详情见 `LICENSE-MIT` 与 `LICENSE-APACHE`。
+本项目采用 MIT 或 Apache-2.0 双许可协议，详情见 [`LICENSE-MIT`](LICENSE-MIT) 与 [`LICENSE-APACHE`](LICENSE-APACHE)。
+第三方组件的许可与归属声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
