@@ -63,6 +63,14 @@ fn print_help() {
       -o, --output <FILE>          写入文件而不是标准输出
   ulyreader save <FILE> [-o OUT]   将 EPUB 清洗或 TXT 转换为 EPUB3（默认 <NAME>-epub3.epub）
       -o, --output <FILE>          指定输出的 .epub 文件
+      --preset <LEVEL>             清洗程度：minimal（保留最多）| standard（默认）| strict（最严格）
+      --keep-inline-styles         保留内联 style 与 <style>（默认移除）
+      --keep-legacy-markup         保留 align/bgcolor 等遗留表现属性（默认移除）
+      --keep-embedded-fallback     保留嵌入媒体/交互元素的回退内容（默认整段移除）
+      --lenient-css                保留 @keyframes/@page、厂商前缀、local() 等高级 CSS
+      --no-alt                     不为缺少 alt 的图片补 alt=""
+      --strip-remote-links         移除指向外部的 http(s)/mailto 超链接（保留链接文字）
+      --ncx / --no-ncx             是否附带旧版 NCX 目录（默认不附带）
   ulyreader check <FILE> [选项]    阅读体检：打开与页面诊断、抽样渲染、文字层与目录元数据检查
       --json                       以 JSON 输出体检报告
       --deep                       逐页检查全部页面（默认均匀抽样最多 12 页）
@@ -583,14 +591,63 @@ fn format_check_bytes(bytes: u64) -> String {
 }
 
 fn cmd_save(args: &[String]) -> i32 {
-    let (output_opt, rest) = split_opt(args, "--output");
-    let (short_output, rest) = split_opt(&rest, "-o");
-    let output_opt = output_opt.or(short_output);
-    let Some(path) = rest.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("用法：ulyreader save <FILE> [-o OUTPUT.epub]");
+    let mut output_opt: Option<String> = None;
+    let mut input_path: Option<String> = None;
+    let mut clean = EpubCleanOptions::standard();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-o" | "--output" => {
+                if i + 1 >= args.len() {
+                    eprintln!("错误：{arg} 需要一个输出路径");
+                    return 2;
+                }
+                i += 1;
+                output_opt = Some(args[i].clone());
+            }
+            "--preset" | "--level" => {
+                if i + 1 >= args.len() {
+                    eprintln!("错误：{arg} 需要 minimal / standard / strict");
+                    return 2;
+                }
+                i += 1;
+                match EpubCleanOptions::from_preset(&args[i]) {
+                    Some(p) => clean = p,
+                    None => {
+                        eprintln!("错误：未知预设 `{}`（可选：minimal / standard / strict）", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--keep-inline-styles" => clean.strip_inline_styles = false,
+            "--keep-legacy-markup" => clean.strip_legacy_markup = false,
+            "--keep-embedded-fallback" => clean.strip_embedded_media = false,
+            "--lenient-css" => clean.sanitize_css = false,
+            "--no-alt" => clean.fill_missing_alt = false,
+            "--strip-remote-links" => clean.strip_remote_links = true,
+            "--ncx" => clean.include_ncx = true,
+            "--no-ncx" => clean.include_ncx = false,
+            "--standard" => clean = EpubCleanOptions::standard(),
+            "--minimal" => clean = EpubCleanOptions::minimal(),
+            "--strict" => clean = EpubCleanOptions::strict(),
+            a if a.starts_with('-') => {
+                eprintln!("错误：未知选项 `{a}`");
+                return 2;
+            }
+            _ => {
+                if input_path.is_none() {
+                    input_path = Some(arg.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(path) = input_path else {
+        eprintln!("用法：ulyreader save <FILE> [-o OUTPUT.epub] [--preset minimal|standard|strict]");
         return 2;
     };
-    let mut src = match open_book(path) {
+    let mut src = match open_book(&path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("错误：{e}");
@@ -599,7 +656,7 @@ fn cmd_save(args: &[String]) -> i32 {
     };
     let limits = Limits::default();
     let out_path = output_opt.map(PathBuf::from).unwrap_or_else(|| {
-        let p = Path::new(path);
+        let p = Path::new(&path);
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("book");
         p.with_file_name(format!("{stem}-epub3.epub"))
     });
@@ -608,7 +665,7 @@ fn cmd_save(args: &[String]) -> i32 {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    match src.save_epub3_to_file(&out_path, &limits) {
+    match src.save_epub3_to_file_with_options(&out_path, &limits, &clean) {
         Ok(()) => {}
         Err(FormatError::NotImplemented(_)) => {
             eprintln!("错误：仅支持将 EPUB 或 TXT 文件另存为 EPUB3。");

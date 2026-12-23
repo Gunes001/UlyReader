@@ -16,7 +16,7 @@
 //!    expose it.
 
 use crate::core::{
-    FormatError, Limits, LinkOutcome, PublicationInfo, PublicationSource, RawSection, ResolveOutcome,
+    EpubCleanOptions, FormatError, Limits, LinkOutcome, PublicationInfo, PublicationSource, RawSection, ResolveOutcome,
     ResourceBase, ResourceId, ResourceRef, SectionId, SourceDiagnostics, TocApplyResult, TocGeneration,
     TocOptions, TocRuleInfo,
 };
@@ -570,7 +570,15 @@ impl PublicationSource for DynamicSource {
     }
 
     fn save_epub3(&mut self, limits: &Limits) -> Result<Vec<u8>, FormatError> {
-        let args = serde_json::to_vec(&serde_json::json!({ "limits": limits }))
+        self.save_epub3_with_options(limits, &EpubCleanOptions::default())
+    }
+
+    fn save_epub3_with_options(
+        &mut self,
+        limits: &Limits,
+        options: &EpubCleanOptions,
+    ) -> Result<Vec<u8>, FormatError> {
+        let args = serde_json::to_vec(&serde_json::json!({ "limits": limits, "options": options }))
             .map_err(|e| FormatError::InvalidDocument(format!("failed to serialize plugin args: {e}")))?;
         let (_, blob) = self.call_plugin(METHOD_SAVE_EPUB3, &args)?;
         Ok(blob)
@@ -581,9 +589,19 @@ impl PublicationSource for DynamicSource {
         path: &Path,
         limits: &Limits,
     ) -> Result<(), FormatError> {
+        self.save_epub3_to_file_with_options(path, limits, &EpubCleanOptions::default())
+    }
+
+    fn save_epub3_to_file_with_options(
+        &mut self,
+        path: &Path,
+        limits: &Limits,
+        options: &EpubCleanOptions,
+    ) -> Result<(), FormatError> {
         let args = serde_json::to_vec(&serde_json::json!({
             "path": uly_format_api::path_as_bytes(path),
             "limits": limits,
+            "options": options,
         }))
         .map_err(|e| FormatError::InvalidDocument(format!("failed to serialize plugin args: {e}")))?;
         let _ = self.call_plugin(METHOD_SAVE_EPUB3_TO_FILE, &args)?;

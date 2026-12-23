@@ -23,7 +23,15 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 pub(super) fn build_epub3(source: &mut EpubSource, limits: &Limits) -> Result<Vec<u8>, FormatError> {
-    let cursor = write_epub3_archive(source, limits, Cursor::new(Vec::new()))?;
+    build_epub3_with_options(source, limits, &EpubCleanOptions::default())
+}
+
+pub(super) fn build_epub3_with_options(
+    source: &mut EpubSource,
+    limits: &Limits,
+    options: &EpubCleanOptions,
+) -> Result<Vec<u8>, FormatError> {
+    let cursor = write_epub3_archive(source, limits, options, Cursor::new(Vec::new()))?;
     let bytes = cursor.into_inner();
     if bytes.len() as u64 > limits.archive_bytes_max {
         return Err(FormatError::ResourceTooLarge);
@@ -36,6 +44,15 @@ pub(super) fn build_epub3_to_file(
     path: &std::path::Path,
     limits: &Limits,
 ) -> Result<(), FormatError> {
+    build_epub3_to_file_with_options(source, path, limits, &EpubCleanOptions::default())
+}
+
+pub(super) fn build_epub3_to_file_with_options(
+    source: &mut EpubSource,
+    path: &std::path::Path,
+    limits: &Limits,
+    options: &EpubCleanOptions,
+) -> Result<(), FormatError> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => std::path::Path::new("."),
@@ -46,7 +63,7 @@ pub(super) fn build_epub3_to_file(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = parent.join(format!(".{name}.tmp-{}-{stamp}", std::process::id()));
-    match write_epub3_file_attempt(source, limits, &tmp) {
+    match write_epub3_file_attempt(source, limits, options, &tmp) {
         Ok(()) => {
             if std::fs::rename(&tmp, path).is_ok() {
                 return Ok(());
@@ -61,7 +78,7 @@ pub(super) fn build_epub3_to_file(
             return Err(err);
         }
     }
-    match write_epub3_file_attempt(source, limits, path) {
+    match write_epub3_file_attempt(source, limits, options, path) {
         Ok(()) => Ok(()),
         Err(err) => {
             let _ = std::fs::remove_file(path);
@@ -73,10 +90,11 @@ pub(super) fn build_epub3_to_file(
 fn write_epub3_file_attempt(
     source: &mut EpubSource,
     limits: &Limits,
+    options: &EpubCleanOptions,
     path: &std::path::Path,
 ) -> Result<(), FormatError> {
     let file = std::fs::File::create(path).map_err(FormatError::Io)?;
-    let file = write_epub3_archive(source, limits, file)?;
+    let file = write_epub3_archive(source, limits, options, file)?;
     let len = file.metadata().map_err(FormatError::Io)?.len();
     if len > limits.archive_bytes_max as u64 {
         drop(file);
@@ -90,6 +108,7 @@ fn write_epub3_file_attempt(
 fn write_epub3_archive<W: Write + Seek>(
     source: &mut EpubSource,
     limits: &Limits,
+    options: &EpubCleanOptions,
     sink: W,
 ) -> Result<W, FormatError> {
     let info = source.info.clone();
@@ -132,7 +151,7 @@ fn write_epub3_archive<W: Write + Seek>(
     for idx in 0..source.sections.len() {
         let section_path = source.sections[idx].archive_path.clone();
         let output_path = format!("text/chapter-{:03}.xhtml", idx + 1);
-        let (xhtml, title) = clean_chapter(source, limits, &mut out, &allowed, idx, &section_path, &sections_map, &target_ids)?;
+        let (xhtml, title) = clean_chapter(source, limits, &mut out, &allowed, options, idx, &section_path, &sections_map, &target_ids)?;
         if xhtml.len() > limits.xhtml_bytes_max {
             return Err(FormatError::ResourceTooLarge);
         }
@@ -141,9 +160,20 @@ fn write_epub3_archive<W: Write + Seek>(
     }
 
     let nav = build_nav(&info, &chapters, &sections_map, &target_ids, source.reading_start);
-    let opf = build_opf(&info, &extras, &chapters, &out.resources, cover_output.as_deref());
+    let opf = build_opf(
+        &info,
+        &extras,
+        &chapters,
+        &out.resources,
+        cover_output.as_deref(),
+        options.include_ncx,
+    );
     write_output_entry(&mut writer, "EPUB/package.opf", opf.as_bytes(), CompressionMethod::Deflated, &mut written, limits)?;
     write_output_entry(&mut writer, "EPUB/nav.xhtml", nav.as_bytes(), CompressionMethod::Deflated, &mut written, limits)?;
+    if options.include_ncx {
+        let ncx = build_ncx(&info, &chapters, source.reading_start);
+        write_output_entry(&mut writer, "EPUB/toc.ncx", ncx.as_bytes(), CompressionMethod::Deflated, &mut written, limits)?;
+    }
 
     for res in &out.resources {
         let owned: Vec<u8>;
@@ -533,6 +563,7 @@ fn process_stylesheet(
     limits: &Limits,
     out: &mut OutputState,
     archive_path: &str,
+    strict_css: bool,
 ) -> Result<Option<String>, FormatError> {
     if let Some(cached) = out.css_names.get(archive_path) {
         return Ok(cached.clone());
@@ -550,7 +581,7 @@ fn process_stylesheet(
         Err(err) => return Err(err),
     };
     let text = String::from_utf8_lossy(&bytes);
-    let cleaned = sanitize_css(&text, archive_path, source, limits, out)?;
+    let cleaned = sanitize_css(&text, archive_path, source, limits, out, strict_css)?;
     let trimmed = cleaned.trim();
     if trimmed.is_empty() || !trimmed.contains('{') {
         out.css_names.insert(archive_path.to_string(), None);
@@ -908,6 +939,7 @@ fn build_opf(
     chapters: &[(String, String)],
     resources: &[SavedResource],
     cover_output: Option<&str>,
+    include_ncx: bool,
 ) -> String {
     let mut xml = String::new();
     let lang = info
@@ -1048,6 +1080,9 @@ fn build_opf(
     xml.push_str("  </metadata>\n");
     xml.push_str("  <manifest>\n");
     xml.push_str("    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n");
+    if include_ncx {
+        xml.push_str("    <item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n");
+    }
     for (idx, (path, _)) in chapters.iter().enumerate() {
         xml.push_str(&format!(
             "    <item id=\"chapter-{}\" href=\"{}\" media-type=\"application/xhtml+xml\"/>\n",
@@ -1088,10 +1123,11 @@ fn build_opf(
         }
     }
     xml.push_str("  </manifest>\n");
+    let toc_attr = if include_ncx { " toc=\"ncx\"" } else { "" };
     if let Some(dir) = &extras.page_progression_direction {
-        xml.push_str(&format!("  <spine page-progression-direction=\"{}\">\n", escape_attr(dir)));
+        xml.push_str(&format!("  <spine page-progression-direction=\"{}\"{}>\n", escape_attr(dir), toc_attr));
     } else {
-        xml.push_str("  <spine>\n");
+        xml.push_str(&format!("  <spine{}>\n", toc_attr));
     }
     for idx in 0..chapters.len() {
         xml.push_str(&format!("    <itemref idref=\"chapter-{}\"/>\n", idx + 1));
@@ -1323,6 +1359,50 @@ fn build_nav(
     xml
 }
 
+fn build_ncx(
+    info: &PublicationInfo,
+    chapters: &[(String, String)],
+    _reading_start: SectionId,
+) -> String {
+    let lang = info.language.as_deref().and_then(valid_lang).unwrap_or_else(|| "und".to_string());
+    let uid = info
+        .identifier
+        .as_deref()
+        .map(|s| collapse_ws(&clean_xml_chars(s)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| generated_identifier(info));
+    let (contents_label, _, _, chapter_label) = nav_labels(&lang);
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    xml.push_str("<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\" xml:lang=\"");
+    xml.push_str(&escape_attr(&lang));
+    xml.push_str("\">\n");
+    xml.push_str("  <head>\n");
+    xml.push_str(&format!("    <meta name=\"dtb:uid\" content=\"{}\"/>\n", escape_attr(&uid)));
+    xml.push_str("    <meta name=\"dtb:depth\" content=\"1\"/>\n");
+    xml.push_str("    <meta name=\"dtb:totalPageCount\" content=\"0\"/>\n");
+    xml.push_str("    <meta name=\"dtb:maxPageNumber\" content=\"0\"/>\n");
+    xml.push_str("  </head>\n");
+    xml.push_str(&format!("  <docTitle><text>{}</text></docTitle>\n", escape_text(contents_label)));
+    xml.push_str("  <navMap>\n");
+    for (idx, (path, title)) in chapters.iter().enumerate() {
+        let label = if title.trim().is_empty() {
+            format!("{} {}", chapter_label, idx + 1)
+        } else {
+            title.trim().to_string()
+        };
+        xml.push_str(&format!(
+            "    <navPoint id=\"navpoint-{}\" playOrder=\"{}\">\n      <navLabel><text>{}</text></navLabel>\n      <content src=\"{}\"/>\n    </navPoint>\n",
+            idx + 1,
+            idx + 1,
+            escape_text(&label),
+            escape_attr(path)
+        ));
+    }
+    xml.push_str("  </navMap>\n</ncx>\n");
+    xml
+}
+
 fn sanitize_fragment(raw: Option<&str>) -> Option<String> {
     let raw = raw?.trim();
     if raw.is_empty() || raw.len() > 256 {
@@ -1354,6 +1434,7 @@ struct ChapterCtx<'a> {
     sections_map: &'a HashMap<String, String>,
     target_ids: &'a HashMap<String, HashSet<String>>,
     allowed: &'a HashSet<&'static str>,
+    options: &'a EpubCleanOptions,
     seen_ids: HashSet<String>,
 }
 
@@ -1362,6 +1443,7 @@ fn clean_chapter(
     limits: &Limits,
     out: &mut OutputState,
     allowed: &HashSet<&'static str>,
+    options: &EpubCleanOptions,
     _idx: usize,
     section_path: &str,
     sections_map: &HashMap<String, String>,
@@ -1443,20 +1525,22 @@ fn clean_chapter(
             }
             let Some(href) = attr_ci(link, "href") else { continue; };
             let Some(resolved) = resolve_local_path(section_path, &href) else { continue; };
-            if let Some(css_path) = process_stylesheet(source, limits, out, &resolved)? {
+            if let Some(css_path) = process_stylesheet(source, limits, out, &resolved, options.sanitize_css)? {
                 if seen_links.insert(css_path.clone()) {
                     style_links.push(css_path);
                 }
             }
         }
-        for style_node in h.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("style")) {
-            let css_text = descendant_text(style_node);
-            let cleaned_css = sanitize_css(&css_text, section_path, source, limits, out)?;
-            let trimmed = cleaned_css.trim();
-            if !trimmed.is_empty() && trimmed.contains('{') {
-                if out.css_total_bytes.saturating_add(trimmed.len()) <= limits.css_total_bytes_max {
-                    out.css_total_bytes += trimmed.len();
-                    inline_styles.push(trimmed.to_string());
+        if !options.strip_inline_styles {
+            for style_node in h.descendants().filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("style")) {
+                let css_text = descendant_text(style_node);
+                let cleaned_css = sanitize_css(&css_text, section_path, source, limits, out, options.sanitize_css)?;
+                let trimmed = cleaned_css.trim();
+                if !trimmed.is_empty() && trimmed.contains('{') {
+                    if out.css_total_bytes.saturating_add(trimmed.len()) <= limits.css_total_bytes_max {
+                        out.css_total_bytes += trimmed.len();
+                        inline_styles.push(trimmed.to_string());
+                    }
                 }
             }
         }
@@ -1473,6 +1557,7 @@ fn clean_chapter(
             sections_map,
             target_ids,
             allowed,
+            options,
             seen_ids: HashSet::new(),
         };
         if let Some(b) = body {
@@ -1648,6 +1733,11 @@ impl<'a> ChapterCtx<'a> {
         }
         let tag = node.tag_name().name().to_ascii_lowercase();
         if is_dropped_element(&tag) {
+            if !self.options.strip_embedded_media && is_unwrappable_embedded(&tag) {
+                // Minimal-repair mode: keep the element's fallback children
+                // instead of discarding the whole subtree.
+                return self.serialize_children(node, buf, depth + 1);
+            }
             return Ok(());
         }
         if tag == "img" {
@@ -1827,6 +1917,43 @@ impl<'a> ChapterCtx<'a> {
                         wrote_role = true;
                     }
                 }
+                "style" if !self.options.strip_inline_styles => {
+                    let raw = clean_xml_chars(value);
+                    if self.options.sanitize_css {
+                        if let Ok(cleaned) = sanitize_declarations(
+                            &raw,
+                            self.section_path,
+                            self.source,
+                            self.limits,
+                            self.out,
+                            true,
+                        ) {
+                            let cleaned = cleaned.trim().trim_end_matches(';').trim();
+                            if !cleaned.is_empty() && cleaned.len() <= 2048 {
+                                buf.push_str(&format!(" style=\"{}\"", escape_attr(&cleaned)));
+                            }
+                        }
+                    } else if raw.len() <= 2048
+                        && css_tokens_safe(&raw, true)
+                        && !raw.to_ascii_lowercase().contains("expression(")
+                        && !raw.to_ascii_lowercase().contains("javascript:")
+                        && !raw.to_ascii_lowercase().contains("@import")
+                    {
+                        let cleaned = collapse_ws(&raw);
+                        if !cleaned.is_empty() {
+                            buf.push_str(&format!(" style=\"{}\"", escape_attr(&cleaned)));
+                        }
+                    }
+                }
+                _ if !self.options.strip_legacy_markup && is_legacy_presentational_attr(tag, &local_lower) => {
+                    let v = collapse_ws(&clean_xml_chars(value));
+                    if !v.is_empty()
+                        && v.len() <= 64
+                        && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '%' | '.' | ',' | '-' | ' '))
+                    {
+                        buf.push_str(&format!(" {}=\"{}\"", local_lower, escape_attr(&v)));
+                    }
+                }
                 "alt" if tag == "img" => {
                     let v = truncate_chars(&clean_xml_chars(value), 1024);
                     buf.push_str(&format!(" alt=\"{}\"", escape_attr(&v)));
@@ -1904,7 +2031,7 @@ impl<'a> ChapterCtx<'a> {
         buf.push('"');
         // Accessibility: EPUBCheck flags images without an alt attribute. An
         // empty alt marks a decorative image and is stable across roundtrips.
-        if attr_ci(node, "alt").is_none() {
+        if attr_ci(node, "alt").is_none() && self.options.fill_missing_alt {
             buf.push_str(" alt=\"\"");
         }
         self.write_general_attrs(node, "img", buf);
@@ -1936,7 +2063,7 @@ impl<'a> ChapterCtx<'a> {
         }
         let lower = raw.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
-            if raw.chars().any(|c| matches!(c, '<' | '>' | '"' | '\'')) {
+            if raw.chars().any(|c| matches!(c, '<' | '>' | '"' | '\'')) || self.options.strip_remote_links {
                 return (None, false);
             }
             return (Some(raw.to_string()), true);
@@ -2108,6 +2235,54 @@ fn is_mathml_attr(name: &str) -> bool {
             | "shift" | "stackalign" | "scriptalign" | "lquote" | "rquote"
             | "actiontype" | "selection"
     )
+}
+
+/// Elements that may be unwrapped (keeping fallback content) when the user
+/// disables `strip_embedded_media`.
+fn is_unwrappable_embedded(tag: &str) -> bool {
+    matches!(
+        tag,
+        "iframe"
+            | "object"
+            | "embed"
+            | "form"
+            | "input"
+            | "button"
+            | "select"
+            | "textarea"
+            | "option"
+            | "optgroup"
+            | "noscript"
+            | "audio"
+            | "video"
+            | "canvas"
+            | "source"
+            | "track"
+            | "frame"
+            | "frameset"
+            | "applet"
+            | "portal"
+            | "param"
+            | "area"
+            | "map"
+    )
+}
+
+fn is_legacy_presentational_attr(tag: &str, attr: &str) -> bool {
+    match attr {
+        "align" | "valign" | "bgcolor" => {
+            matches!(tag, "p" | "div" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "img" | "hr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+        }
+        "border" | "cellpadding" | "cellspacing" | "frame" | "rules" | "width" => {
+            matches!(tag, "table" | "td" | "th")
+        }
+        "height" => matches!(tag, "table" | "tr" | "td" | "th"),
+        "nowrap" => matches!(tag, "td" | "th"),
+        "hspace" | "vspace" => tag == "img",
+        "color" | "face" | "size" => matches!(tag, "span" | "p" | "div"),
+        "type" | "start" | "value" => false,
+        _ => false,
+    }
 }
 
 fn is_dropped_element(tag: &str) -> bool {
@@ -2845,11 +3020,12 @@ fn sanitize_css(
     source: &mut EpubSource,
     limits: &Limits,
     out: &mut OutputState,
+    strict: bool,
 ) -> Result<String, FormatError> {
     let no_comments = strip_css_comments(input);
     let mut parser = CssParser::new(&no_comments);
     parser.set_nested_block_limit(32);
-    sanitize_css_rule_list(&no_comments, &mut parser, base, source, limits, out, 0)
+    sanitize_css_rule_list(&no_comments, &mut parser, base, source, limits, out, strict, 0)
 }
 
 fn strip_css_comments(input: &str) -> String {
@@ -2934,6 +3110,7 @@ fn sanitize_css_rule_list(
     source: &mut EpubSource,
     limits: &Limits,
     out: &mut OutputState,
+    strict: bool,
     depth: usize,
 ) -> Result<String, FormatError> {
     let mut result = String::new();
@@ -3003,7 +3180,7 @@ fn sanitize_css_rule_list(
                     }
                     let mut inner: Option<Result<String, FormatError>> = None;
                     let parsed = parser.parse_nested_block(|input| -> Result<(), cssparser::ParseError<()>> {
-                        match sanitize_css_rule_list(css, input, base, source, limits, out, depth + 1) {
+                        match sanitize_css_rule_list(css, input, base, source, limits, out, strict, depth + 1) {
                             Ok(text) => {
                                 inner = Some(Ok(text));
                                 Ok(())
@@ -3039,13 +3216,44 @@ fn sanitize_css_rule_list(
                     });
                     if parsed.is_ok() {
                         if let Some(content) = content {
-                            if let Some(body) = sanitize_font_face(&content, base, source, limits, out)? {
+                            if let Some(body) = sanitize_font_face(&content, base, source, limits, out, strict)? {
                                 result.push_str(&format!("@font-face {{ {} }}\n", body));
                             }
                         }
                     }
                 }
-                // @keyframes, @page, @counter-style, @namespace, @property, @import, etc. are dropped.
+                name if !strict
+                    && matches!(name, "keyframes" | "-webkit-keyframes" | "page" | "counter-style") =>
+                {
+                    let mut content: Option<String> = None;
+                    let parsed = parser.parse_nested_block(|input| -> Result<(), cssparser::ParseError<()>> {
+                        let start = input.position();
+                        consume_css_tokens(input)?;
+                        content = Some(input.slice_from(start).to_string());
+                        Ok(())
+                    });
+                    if parsed.is_ok() {
+                        let cleaned_prelude = sanitize_at_prelude(prelude);
+                        if let Some(content) = content {
+                            let body = clean_xml_chars(&content);
+                            let body_trim = body.trim();
+                            if !cleaned_prelude.is_empty()
+                                && !body_trim.is_empty()
+                                && body_trim.len() <= 64 * 1024
+                                && !body_trim.contains('\\')
+                                && !body_trim.to_ascii_lowercase().contains("expression(")
+                                && !body_trim.to_ascii_lowercase().contains("javascript:")
+                                && css_tokens_safe(body_trim, false)
+                            {
+                                result.push_str(&format!(
+                                    "@{} {} {{ {} }}\n",
+                                    at_name, cleaned_prelude, body_trim
+                                ));
+                            }
+                        }
+                    }
+                }
+                // @import, @namespace, @property, etc. are always dropped.
                 _ => {
                     let _ = parser.parse_nested_block(|input| consume_css_tokens(input));
                 }
@@ -3101,8 +3309,8 @@ fn sanitize_css_rule_list(
             continue;
         }
         let Some(block_text) = block_text else { continue; };
-        let Some(selector) = sanitize_selector(selector_raw) else { continue; };
-        let decls = sanitize_declarations(&block_text, base, source, limits, out)?;
+        let Some(selector) = sanitize_selector(selector_raw, strict) else { continue; };
+        let decls = sanitize_declarations(&block_text, base, source, limits, out, strict)?;
         let decls_trim = decls.trim();
         if !decls_trim.is_empty() {
             result.push_str(&format!("{} {{ {} }}\n", selector, decls_trim));
@@ -3232,7 +3440,7 @@ fn scan_css_tokens(
     }
 }
 
-fn sanitize_selector(raw: &str) -> Option<String> {
+fn sanitize_selector(raw: &str, strict: bool) -> Option<String> {
     let cleaned = clean_xml_chars(raw).replace(['\n', '\r', '\t'], " ");
     let mut parts: Vec<String> = Vec::new();
     for part in split_css_top_level(&cleaned, b',') {
@@ -3247,11 +3455,12 @@ fn sanitize_selector(raw: &str) -> Option<String> {
         if lower.contains(":host")
             || lower.contains("::slotted")
             || lower.contains("::part")
-            || lower.contains("::-webkit-")
-            || lower.contains("::-moz-")
-            || lower.contains(":-moz-")
-            || lower.contains(":-ms-")
-            || lower.contains(":-webkit-")
+            || (strict
+                && (lower.contains("::-webkit-")
+                    || lower.contains("::-moz-")
+                    || lower.contains(":-moz-")
+                    || lower.contains(":-ms-")
+                    || lower.contains(":-webkit-")))
             || part.contains('<')
             || part.contains('{')
             || part.contains('}')
@@ -3414,6 +3623,7 @@ fn sanitize_declarations(
     source: &mut EpubSource,
     limits: &Limits,
     out: &mut OutputState,
+    strict: bool,
 ) -> Result<String, FormatError> {
     let mut result = String::new();
     let mut count = 0usize;
@@ -3425,8 +3635,10 @@ fn sanitize_declarations(
         let prop = prop_raw.trim().to_ascii_lowercase();
         if prop.is_empty()
             || prop.len() > 64
-            || prop.starts_with('-')
-            || !prop.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            || (strict && prop.starts_with('-'))
+            || !prop
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         {
             continue;
         }
@@ -3474,6 +3686,7 @@ fn sanitize_font_face(
     source: &mut EpubSource,
     limits: &Limits,
     out: &mut OutputState,
+    strict: bool,
 ) -> Result<Option<String>, FormatError> {
     let mut family: Option<String> = None;
     let mut src: Option<String> = None;
@@ -3492,7 +3705,7 @@ fn sanitize_font_face(
             }
             "src" => {
                 if src.is_none() {
-                    src = sanitize_font_src(&val, base, source, limits, out)?;
+                    src = sanitize_font_src(&val, base, source, limits, out, strict)?;
                 }
             }
             "font-weight" | "font-style" | "font-display" | "unicode-range" | "font-stretch"
@@ -3538,6 +3751,7 @@ fn sanitize_font_src(
     source: &mut EpubSource,
     limits: &Limits,
     out: &mut OutputState,
+    strict: bool,
 ) -> Result<Option<String>, FormatError> {
     let mut kept: Vec<String> = Vec::new();
     for segment in split_css_top_level(value, b',') {
@@ -3552,8 +3766,20 @@ fn sanitize_font_src(
         if !lower.starts_with("url(") && !lower.starts_with("local(") {
             continue;
         }
-        // Drop deprecated local() fallbacks; only packaged font files are kept.
+        // Drop deprecated local() fallbacks in strict mode; lenient mode keeps
+        // safe system-font fallbacks alongside packaged font files.
         if lower.starts_with("local(") {
+            if strict {
+                continue;
+            }
+            let safe_local = seg.len() <= 256
+                && !seg.to_ascii_lowercase().contains("expression(")
+                && !seg.contains('<')
+                && !seg.contains('\\')
+                && css_tokens_safe(seg, false);
+            if safe_local {
+                kept.push(seg.to_string());
+            }
             continue;
         }
         if lower.contains("expression(") || lower.contains("javascript:") || seg.contains('<') {

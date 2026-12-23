@@ -8,8 +8,8 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use uly_core::{
-    FormatError, Limits, LinkOutcome, PublicationSource, RawSection, ResolveOutcome,
-    ResourceBase, ResourceId, ResourceRef, ResourceTarget, SectionId, TocOptions,
+    EpubCleanOptions, FormatError, Limits, LinkOutcome, PublicationSource, RawSection,
+    ResolveOutcome, ResourceBase, ResourceId, ResourceRef, ResourceTarget, SectionId, TocOptions,
 };
 
 pub const ABI_VERSION: u32 = 1;
@@ -142,6 +142,15 @@ struct LimitsArgs {
 struct SaveFileArgs {
     path: Vec<u8>,
     limits: Limits,
+    #[serde(default)]
+    options: EpubCleanOptions,
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveArgs {
+    limits: Limits,
+    #[serde(default)]
+    options: EpubCleanOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,14 +356,14 @@ pub fn dispatch_call<S: PublicationSource>(
             to_call_outcome(&out)
         }
         METHOD_SAVE_EPUB3 => {
-            let a: LimitsArgs = parse_args(args)?;
-            let blob = source.save_epub3(&a.limits)?;
+            let a: SaveArgs = parse_args(args)?;
+            let blob = source.save_epub3_with_options(&a.limits, &a.options)?;
             Ok(CallOutcome { json: Vec::new(), blob })
         }
         METHOD_SAVE_EPUB3_TO_FILE => {
             let a: SaveFileArgs = parse_args(args)?;
             let path = path_from_bytes(&a.path);
-            source.save_epub3_to_file(path, &a.limits)?;
+            source.save_epub3_to_file_with_options(path, &a.limits, &a.options)?;
             Ok(CallOutcome { json: Vec::new(), blob: Vec::new() })
         }
         METHOD_TOC_RULES => {

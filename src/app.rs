@@ -838,35 +838,18 @@ pub fn run_with_book(initial_book: Option<PathBuf>) -> Result<(), Box<dyn std::e
                     }
                 }
                 "save_epub3" => {
-                    menu_request_seq += 1;
-                    let request_id = menu_request_seq;
                     let active = current_book
                         .as_ref()
                         .filter(|b| supports_epub3_save(&b.format) && b.generation == generation && b.book_id != 0)
                         .cloned();
                     match active {
-                        Some(book) => {
-                            let suggested = suggested_epub3_name(&book.path);
-                            if let Some(path) = pick_save_epub_file(&suggested) {
-                                let _ = worker_tx.send(WorkerCmd::SaveEpub3As {
-                                    request_id,
-                                    generation: book.generation,
-                                    book_id: book.book_id,
-                                    path,
-                                });
-                            } else {
-                                send_json(&webview, &json!({
-                                    "type": "save_epub3_cancelled",
-                                    "request_id": request_id,
-                                    "generation": book.generation,
-                                    "book_id": book.book_id,
-                                }));
-                            }
+                        Some(_) => {
+                            send_json(&webview, &json!({ "type": "save_epub3_options" }));
                         }
                         None => {
                             send_json(&webview, &json!({
                                 "type": "save_epub3_failed",
-                                "request_id": request_id,
+                                "request_id": 0,
                                 "generation": generation,
                                 "book_id": 0,
                                 "error": UserError::new("no_book", "请先打开一本 EPUB 或 TXT 图书。", Some("仅支持将 EPUB 或 TXT 文件另存为 EPUB3。")),
@@ -1539,7 +1522,7 @@ enum WorkerCmd {
     LoadSection { generation: u64, book_id: u64, section: SectionId, target: Option<Locator> },
     ProbeSection { generation: u64, book_id: u64, section: SectionId },
     RequestResources { generation: u64, book_id: u64, ids: Vec<ResourceId>, widths: HashMap<u32, u32> },
-    SaveEpub3As { request_id: u64, generation: u64, book_id: u64, path: PathBuf },
+    SaveEpub3As { request_id: u64, generation: u64, book_id: u64, path: PathBuf, options: EpubCleanOptions },
     CheckEpub { request_id: u64, generation: u64, book_id: u64 },
     PreviewToc { request_id: u64, generation: u64, book_id: u64, options: TocOptions },
     ApplyToc { request_id: u64, generation: u64, book_id: u64, options: TocOptions, anchor_section: Option<SectionId> },
@@ -1801,7 +1784,7 @@ fn worker_loop(
                     },
                 );
             }
-            WorkerCmd::SaveEpub3As { request_id, generation: g, book_id: b, path } => {
+            WorkerCmd::SaveEpub3As { request_id, generation: g, book_id: b, path, options } => {
                 if g != generation || b != book_id {
                     continue;
                 }
@@ -1817,7 +1800,7 @@ fn worker_loop(
                     );
                     continue;
                 };
-                match src.save_epub3_to_file(&path, &limits) {
+                match src.save_epub3_to_file_with_options(&path, &limits, &options) {
                     Ok(()) => {
                         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         if debug_enabled() {
@@ -2131,7 +2114,7 @@ enum UiToHost {
     UpdateSettings { generation: u64, settings: ReaderSettings },
     CloseBook { generation: u64, book_id: u64 },
     SetFocusMode { enabled: bool },
-    SaveEpub3As { request_id: u64, generation: u64, book_id: u64 },
+    SaveEpub3As { request_id: u64, generation: u64, book_id: u64, #[serde(default)] options: EpubCleanOptions },
     PrintBook { request_id: u64, generation: u64, book_id: u64 },
     PreviewToc { request_id: u64, generation: u64, book_id: u64, options: TocOptions },
     ApplyToc { request_id: u64, generation: u64, book_id: u64, options: TocOptions, anchor_section: Option<SectionId> },
@@ -2272,7 +2255,7 @@ fn handle_ipc(
                 send_settings_payload(webview, settings, current_book.as_ref(), "theme_changed");
             }
         }
-        UiToHost::SaveEpub3As { request_id, generation: g, book_id } => {
+        UiToHost::SaveEpub3As { request_id, generation: g, book_id, options } => {
             let active = current_book
                 .as_ref()
                 .filter(|b| {
@@ -2291,6 +2274,7 @@ fn handle_ipc(
                             generation: g,
                             book_id,
                             path,
+                            options,
                         });
                     } else {
                         send_json(webview, &json!({

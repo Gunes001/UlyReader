@@ -184,6 +184,26 @@ pub struct EpubAudit {
     pub css_empty_urls: usize,
     /// `<img>` elements without an `alt` attribute (accessibility).
     pub imgs_missing_alt: usize,
+
+    // Additional structural/semantic checks (metadata, XML, ids, links).
+    /// Required `dc:title` missing or empty (OPF_041/042).
+    pub missing_title: bool,
+    /// Required `dc:language` missing or empty (OPF_041/042).
+    pub missing_language: bool,
+    /// Duplicate `id` values on manifest items (OPF_061).
+    pub duplicate_manifest_ids: usize,
+    /// `dcterms:modified` is present but malformed/not UTC, or appears more than once.
+    pub dcterms_modified_invalid: bool,
+    /// Content documents that fail well-formed XML parsing (EPUB3 XHTML requirement).
+    pub malformed_documents: usize,
+    /// EPUB3 nav document exists but has no `epub:type="toc"` navigation.
+    pub nav_without_toc: bool,
+    /// Duplicate `id` (or legacy `name`) values within a single content document.
+    pub duplicate_document_ids: usize,
+    /// Local `href`/`src` targets that do not resolve to a packaged file.
+    pub broken_resource_links: usize,
+    /// Local fragment links (`#id`) whose target id is missing in the target document.
+    pub broken_fragments: usize,
 }
 
 /// Optional format-level diagnostics used by the reading checkup. Formats
@@ -1041,6 +1061,86 @@ pub fn clamp_font_size(size_px: f32) -> f32 {
 // Format-independent publication source
 // ---------------------------------------------------------------------------
 
+/// User-selectable cleanup actions for "Save As EPUB 3".
+///
+/// The source document is never modified: these options only affect the newly
+/// written archive. Safety-critical sanitization (removing scripts, event
+/// handlers, executable URLs and unsafe CSS constructs) is always applied;
+/// the options choose how much additional legacy/formatting content to keep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EpubCleanOptions {
+    /// Remove `style` attributes, `<style>` blocks and inline CSS.
+    pub strip_inline_styles: bool,
+    /// Remove deprecated presentational attributes/elements (align, bgcolor, ...).
+    pub strip_legacy_markup: bool,
+    /// Remove embedded media / interactive elements entirely. When false their
+    /// fallback children are preserved instead of dropping the whole subtree.
+    pub strip_embedded_media: bool,
+    /// Strict CSS cleanup. When false advanced CSS features (vendor prefixes,
+    /// `@keyframes`, `@page`, `local()` font fallbacks, `!important`) are kept
+    /// while unsafe constructs are still removed.
+    pub sanitize_css: bool,
+    /// Add `alt=""` to images that have no alt attribute.
+    pub fill_missing_alt: bool,
+    /// Remove external `http(s)`/`mailto` hyperlinks (link text is kept).
+    pub strip_remote_links: bool,
+    /// Also emit a legacy NCX table of contents for older reading systems.
+    pub include_ncx: bool,
+}
+
+impl Default for EpubCleanOptions {
+    fn default() -> Self {
+        Self {
+            strip_inline_styles: true,
+            strip_legacy_markup: true,
+            strip_embedded_media: true,
+            sanitize_css: true,
+            fill_missing_alt: true,
+            strip_remote_links: false,
+            include_ncx: false,
+        }
+    }
+}
+
+impl EpubCleanOptions {
+    /// Minimal repair: keep formatting, legacy markup and fallback content.
+    pub fn minimal() -> Self {
+        Self {
+            strip_inline_styles: false,
+            strip_legacy_markup: false,
+            strip_embedded_media: false,
+            sanitize_css: false,
+            fill_missing_alt: false,
+            strip_remote_links: false,
+            include_ncx: true,
+        }
+    }
+
+    /// Recommended cleanup (same as `Default`).
+    pub fn standard() -> Self {
+        Self::default()
+    }
+
+    /// Strict cleanup for distribution: drop external links as well.
+    pub fn strict() -> Self {
+        Self {
+            strip_remote_links: true,
+            ..Self::default()
+        }
+    }
+
+    /// Resolve a named preset (`minimal` / `standard` / `strict`).
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "preserve" | "keep" => Some(Self::minimal()),
+            "standard" | "default" => Some(Self::standard()),
+            "strict" => Some(Self::strict()),
+            _ => None,
+        }
+    }
+}
+
 pub trait PublicationSource: Send {
     fn info(&self) -> &PublicationInfo;
     fn section_count(&self) -> usize;
@@ -1111,6 +1211,26 @@ pub trait PublicationSource: Send {
     ) -> Result<(), FormatError> {
         let bytes = self.save_epub3(limits)?;
         write_atomic_file(path, &bytes)
+    }
+
+    /// Build a cleaned EPUB 3 archive using explicit cleanup options.
+    /// Formats that don't support options fall back to `save_epub3`.
+    fn save_epub3_with_options(
+        &mut self,
+        limits: &Limits,
+        _options: &EpubCleanOptions,
+    ) -> Result<Vec<u8>, FormatError> {
+        self.save_epub3(limits)
+    }
+
+    /// Stream a cleaned EPUB 3 archive to `path` using explicit cleanup options.
+    fn save_epub3_to_file_with_options(
+        &mut self,
+        path: &std::path::Path,
+        limits: &Limits,
+        _options: &EpubCleanOptions,
+    ) -> Result<(), FormatError> {
+        self.save_epub3_to_file(path, limits)
     }
 
     /// Available TOC detection rules (TXT only; empty for other formats).
@@ -1290,6 +1410,21 @@ impl PublicationSource for Box<dyn PublicationSource> {
         limits: &Limits,
     ) -> Result<(), FormatError> {
         (**self).save_epub3_to_file(path, limits)
+    }
+    fn save_epub3_with_options(
+        &mut self,
+        limits: &Limits,
+        options: &EpubCleanOptions,
+    ) -> Result<Vec<u8>, FormatError> {
+        (**self).save_epub3_with_options(limits, options)
+    }
+    fn save_epub3_to_file_with_options(
+        &mut self,
+        path: &std::path::Path,
+        limits: &Limits,
+        options: &EpubCleanOptions,
+    ) -> Result<(), FormatError> {
+        (**self).save_epub3_to_file_with_options(path, limits, options)
     }
     fn toc_rules(&self) -> Vec<TocRuleInfo> {
         (**self).toc_rules()

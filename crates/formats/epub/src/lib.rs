@@ -376,6 +376,10 @@ pub struct EpubSource {
     has_ncx: bool,
     has_guide: bool,
     has_dcterms_modified: bool,
+    dcterms_modified_invalid: bool,
+    missing_title: bool,
+    missing_language: bool,
+    duplicate_manifest_ids: usize,
     has_legacy_cover_meta: bool,
     spine_legacy_docs: usize,
     remote_manifest_items: usize,
@@ -432,6 +436,8 @@ impl EpubSource {
         let mut language: Option<String> = None;
         let mut identifier: Option<String> = None;
         let mut has_dcterms_modified = false;
+        let mut dcterms_modified_count = 0usize;
+        let mut dcterms_modified_valid = true;
         let mut has_legacy_cover_meta = false;
         if let Some(metadata) = opf_doc.descendants().find(|n| n.is_element() && n.tag_name().name() == "metadata") {
             for node in metadata.children().filter(|n| n.is_element()) {
@@ -440,6 +446,10 @@ impl EpubSource {
                     let property = node.attribute("property").unwrap_or("").trim();
                     if property.eq_ignore_ascii_case("dcterms:modified") && !text.is_empty() {
                         has_dcterms_modified = true;
+                        dcterms_modified_count = dcterms_modified_count.saturating_add(1);
+                        if !is_utc_timestamp(text) {
+                            dcterms_modified_valid = false;
+                        }
                     }
                     if node
                         .attribute("name")
@@ -467,6 +477,10 @@ impl EpubSource {
             }
         }
         let title_from_metadata = !title.is_empty();
+        let missing_title = title.trim().is_empty();
+        let missing_language = language.as_deref().map(str::trim).unwrap_or("").is_empty();
+        let dcterms_modified_invalid =
+            dcterms_modified_count > 1 || (dcterms_modified_count > 0 && !dcterms_modified_valid);
         let author_from_metadata = !authors.is_empty();
         let unique_id = opf_doc
             .root_element()
@@ -490,10 +504,15 @@ impl EpubSource {
         let mut remote_manifest_items = 0usize;
         let mut missing_manifest_files = 0usize;
         let mut has_ncx_declared = false;
+        let mut seen_manifest_ids: HashSet<String> = HashSet::new();
+        let mut duplicate_manifest_ids = 0usize;
         for item in opf_doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "item") {
             let (Some(id), Some(href)) = (item.attribute("id"), item.attribute("href")) else {
                 continue;
             };
+            if !seen_manifest_ids.insert(id.to_string()) {
+                duplicate_manifest_ids = duplicate_manifest_ids.saturating_add(1);
+            }
             let media_type = item
                 .attribute("media-type")
                 .unwrap_or("")
@@ -766,6 +785,10 @@ impl EpubSource {
             has_ncx,
             has_guide,
             has_dcterms_modified,
+            dcterms_modified_invalid,
+            missing_title,
+            missing_language,
+            duplicate_manifest_ids,
             has_legacy_cover_meta,
             spine_legacy_docs,
             remote_manifest_items,
@@ -775,6 +798,44 @@ impl EpubSource {
             audit_cache: None,
         })
     }
+}
+
+/// Validate the EPUB 3 `dcterms:modified` syntax: `CCYY-MM-DDThh:mm:ssZ` in UTC.
+fn is_utc_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 20 {
+        return false;
+    }
+    let digits_at = |idx: &[usize]| idx.iter().all(|&i| bytes[i].is_ascii_digit());
+    if !(digits_at(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18])
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'Z')
+    {
+        return false;
+    }
+    let num = |s: &str| s.parse::<u32>().ok();
+    let Some(year) = num(&text[0..4]) else { return false; };
+    let Some(month) = num(&text[5..7]) else { return false; };
+    let Some(day) = num(&text[8..10]) else { return false; };
+    let Some(hour) = num(&text[11..13]) else { return false; };
+    let Some(minute) = num(&text[14..16]) else { return false; };
+    let Some(second) = num(&text[17..19]) else { return false; };
+    if year == 0 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }
 
 fn resolve_toc_target(
@@ -1294,6 +1355,23 @@ impl PublicationSource for EpubSource {
         limits: &Limits,
     ) -> Result<(), FormatError> {
         save::build_epub3_to_file(self, path, limits)
+    }
+
+    fn save_epub3_with_options(
+        &mut self,
+        limits: &Limits,
+        options: &EpubCleanOptions,
+    ) -> Result<Vec<u8>, FormatError> {
+        save::build_epub3_with_options(self, limits, options)
+    }
+
+    fn save_epub3_to_file_with_options(
+        &mut self,
+        path: &std::path::Path,
+        limits: &Limits,
+        options: &EpubCleanOptions,
+    ) -> Result<(), FormatError> {
+        save::build_epub3_to_file_with_options(self, path, limits, options)
     }
 }
 

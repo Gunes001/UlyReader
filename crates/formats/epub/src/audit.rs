@@ -2,12 +2,16 @@
 
 use super::*;
 
-const MAX_AUDIT_DOCUMENTS: usize = 128;
-const MAX_AUDIT_STYLESHEETS: usize = 64;
-const MAX_AUDIT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_AUDIT_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SKIPPED_PATH_SAMPLES: usize = 3;
 
 pub(super) fn compute(source: &mut EpubSource, limits: &Limits) -> EpubAudit {
+    // The archive itself is already bounded by `archive_entries_max`, so do not
+    // impose a much smaller per-kind count cap that would truncate legitimate
+    // long books (e.g. serialized novels with 1000+ chapters). Peak memory stays
+    // bounded because files are scanned one at a time under per-file byte caps.
+    let document_limit = limits.archive_entries_max;
+    let stylesheet_limit = limits.archive_entries_max;
     let mut audit = EpubAudit {
         package_version: source.package_version.clone(),
         is_epub3: is_epub3_version(&source.package_version),
@@ -21,8 +25,13 @@ pub(super) fn compute(source: &mut EpubSource, limits: &Limits) -> EpubAudit {
         missing_unique_identifier: source.missing_unique_identifier,
         unresolved_spine_idrefs: source.unresolved_spine_idrefs,
         missing_manifest_files: source.missing_manifest_files,
-        document_limit: MAX_AUDIT_DOCUMENTS,
-        stylesheet_limit: MAX_AUDIT_STYLESHEETS,
+        missing_title: source.missing_title,
+        missing_language: source.missing_language,
+        duplicate_manifest_ids: source.duplicate_manifest_ids,
+        dcterms_modified_invalid: source.dcterms_modified_invalid,
+        nav_without_toc: nav_missing_toc(source, limits),
+        document_limit,
+        stylesheet_limit,
         scan_bytes_limit: MAX_AUDIT_TOTAL_BYTES,
         document_bytes_limit: limits.xhtml_bytes_max,
         stylesheet_bytes_limit: limits.css_sheet_bytes_max,
@@ -72,20 +81,23 @@ pub(super) fn compute(source: &mut EpubSource, limits: &Limits) -> EpubAudit {
     audit.undeclared_content_files = count_undeclared_content_files(source);
 
     let mut budget = MAX_AUDIT_TOTAL_BYTES;
+    let mut doc_ids: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut pending_links: Vec<(String, String)> = Vec::new();
+    const MAX_LINKS: usize = 50_000;
     for (path, media_type) in targets {
         let is_document = media_type == "application/xhtml+xml" || media_type == "text/html";
         let is_stylesheet = media_type == "text/css";
         if !is_document && !is_stylesheet {
             continue;
         }
-        if is_document && audit.scanned_documents >= MAX_AUDIT_DOCUMENTS {
+        if is_document && audit.scanned_documents >= document_limit {
             audit.scan_truncated = true;
             audit.skipped_due_to_document_limit =
                 audit.skipped_due_to_document_limit.saturating_add(1);
             record_skipped(&mut audit, &path);
             continue;
         }
-        if is_stylesheet && audit.scanned_stylesheets >= MAX_AUDIT_STYLESHEETS {
+        if is_stylesheet && audit.scanned_stylesheets >= stylesheet_limit {
             audit.scan_truncated = true;
             audit.skipped_due_to_stylesheet_limit =
                 audit.skipped_due_to_stylesheet_limit.saturating_add(1);
@@ -142,7 +154,20 @@ pub(super) fn compute(source: &mut EpubSource, limits: &Limits) -> EpubAudit {
         audit.scanned_bytes = audit.scanned_bytes.saturating_add(bytes.len());
         let text = String::from_utf8_lossy(&bytes);
         if is_document {
-            scan_xhtml(&text, &mut audit);
+            let mut facts = DocFacts::default();
+            scan_xhtml(&text, &mut audit, &mut facts);
+            if parse_xml_doc(&text).is_err() {
+                audit.malformed_documents = audit.malformed_documents.saturating_add(1);
+            }
+            if pending_links.len() < MAX_LINKS {
+                for link in facts.links {
+                    if pending_links.len() >= MAX_LINKS {
+                        break;
+                    }
+                    pending_links.push((path.clone(), link));
+                }
+            }
+            doc_ids.insert(path.clone(), facts.ids);
             audit.scanned_documents = audit.scanned_documents.saturating_add(1);
         } else {
             let lower = text.to_ascii_lowercase();
@@ -150,7 +175,93 @@ pub(super) fn compute(source: &mut EpubSource, limits: &Limits) -> EpubAudit {
             audit.scanned_stylesheets = audit.scanned_stylesheets.saturating_add(1);
         }
     }
+    for (base, href) in &pending_links {
+        check_document_link(source, &doc_ids, base, href, &mut audit);
+    }
     audit
+}
+
+#[derive(Default)]
+struct DocFacts {
+    ids: HashSet<String>,
+    links: Vec<String>,
+}
+
+fn nav_missing_toc(source: &mut EpubSource, limits: &Limits) -> bool {
+    let nav_path = source.manifest_order.iter().find_map(|path| {
+        let item = source.manifest.get(path)?;
+        item.properties
+            .split_whitespace()
+            .any(|p| p == "nav")
+            .then(|| path.clone())
+    });
+    let Some(path) = nav_path else { return false; };
+    let Ok(bytes) = source.archive.read_capped(&path, limits.xhtml_bytes_max) else {
+        return true;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let Ok(doc) = parse_xml_doc(&text) else { return true; };
+    doc.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("nav"))
+        .any(|n| {
+            n.attributes().any(|a| {
+                let name = a.name();
+                (name.eq_ignore_ascii_case("type") || name.eq_ignore_ascii_case("epub:type"))
+                    && a.value().split_whitespace().any(|t| t.eq_ignore_ascii_case("toc"))
+            })
+        })
+        == false
+}
+
+fn check_document_link(
+    source: &EpubSource,
+    doc_ids: &HashMap<String, HashSet<String>>,
+    base: &str,
+    href: &str,
+    audit: &mut EpubAudit,
+) {
+    let href = href.trim();
+    if href.is_empty() {
+        return;
+    }
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("//") || is_forbidden_scheme(href) || lower.starts_with("mailto:") {
+        return;
+    }
+    let (path_raw, frag) = split_href(href);
+    let decoded_frag = frag
+        .and_then(|f| percent_decode_str(f).decode_utf8().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if path_raw.is_empty() {
+        if let Some(frag) = decoded_frag {
+            if let Some(ids) = doc_ids.get(base) {
+                if !ids.contains(&frag) {
+                    audit.broken_fragments = audit.broken_fragments.saturating_add(1);
+                }
+            }
+        }
+        return;
+    }
+    let Ok(decoded) = percent_decode_str(path_raw).decode_utf8() else {
+        audit.broken_resource_links = audit.broken_resource_links.saturating_add(1);
+        return;
+    };
+    let Some(target) = resolve_relative(base, &decoded) else {
+        audit.broken_resource_links = audit.broken_resource_links.saturating_add(1);
+        return;
+    };
+    if !source.archive.has_entry(&target) {
+        audit.broken_resource_links = audit.broken_resource_links.saturating_add(1);
+        return;
+    }
+    if let Some(frag) = decoded_frag {
+        if let Some(ids) = doc_ids.get(&target) {
+            if !ids.contains(&frag) {
+                audit.broken_fragments = audit.broken_fragments.saturating_add(1);
+            }
+        }
+    }
 }
 
 fn record_skipped(audit: &mut EpubAudit, path: &str) {
@@ -252,7 +363,7 @@ fn is_legacy_attr(attr: &str) -> bool {
     )
 }
 
-fn scan_xhtml(text: &str, audit: &mut EpubAudit) {
+fn scan_xhtml(text: &str, audit: &mut EpubAudit, facts: &mut DocFacts) {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let len = bytes.len();
@@ -338,6 +449,7 @@ fn scan_xhtml(text: &str, audit: &mut EpubAudit) {
                 a += 1;
             }
             let mut value: Option<&str> = None;
+            let mut orig_value: Option<&str> = None;
             if a < end && bytes[a] == b'=' {
                 a += 1;
                 while a < end && is_ws(bytes[a]) {
@@ -351,6 +463,7 @@ fn scan_xhtml(text: &str, audit: &mut EpubAudit) {
                         a += 1;
                     }
                     value = Some(&lower[vs..a]);
+                    orig_value = Some(&text[vs..a]);
                     if a < end {
                         a += 1;
                     }
@@ -360,6 +473,27 @@ fn scan_xhtml(text: &str, audit: &mut EpubAudit) {
                         a += 1;
                     }
                     value = Some(&lower[vs..a]);
+                    orig_value = Some(&text[vs..a]);
+                }
+            }
+
+            if let Some(orig) = orig_value {
+                let orig = orig.trim();
+                if (attr == "id" || (tag == "a" && attr == "name"))
+                    && !orig.is_empty()
+                    && orig.len() <= 512
+                    && facts.ids.len() < 10_000
+                {
+                    if !facts.ids.insert(orig.to_string()) {
+                        audit.duplicate_document_ids =
+                            audit.duplicate_document_ids.saturating_add(1);
+                    }
+                }
+                if matches!(attr, "href" | "src" | "xlink:href" | "poster" | "data")
+                    && !orig.is_empty()
+                    && facts.links.len() < 10_000
+                {
+                    facts.links.push(orig.to_string());
                 }
             }
 

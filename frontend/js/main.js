@@ -72,6 +72,19 @@ const checkReportBody = document.getElementById('check-report-body');
 const checkReportClose = document.getElementById('check-report-close');
 const checkReportTitle = document.getElementById('check-report-title');
 const saveEpub3Btn = document.getElementById('save-epub3-btn');
+const saveOptions = document.getElementById('save-options');
+const saveOptionsBackdrop = document.getElementById('save-options-backdrop');
+const saveOptionsClose = document.getElementById('save-options-close');
+const saveOptionsCancel = document.getElementById('save-options-cancel');
+const saveOptionsConfirm = document.getElementById('save-options-confirm');
+const saveOptionsPreset = document.getElementById('save-options-preset');
+const saveOptInline = document.getElementById('save-opt-inline');
+const saveOptLegacy = document.getElementById('save-opt-legacy');
+const saveOptEmbedded = document.getElementById('save-opt-embedded');
+const saveOptCss = document.getElementById('save-opt-css');
+const saveOptAlt = document.getElementById('save-opt-alt');
+const saveOptRemoteLinks = document.getElementById('save-opt-remote-links');
+const saveOptNcx = document.getElementById('save-opt-ncx');
 const printBtn = document.getElementById('print-btn');
 const tocPanel = document.getElementById('toc-panel');
 const tocBackdrop = document.getElementById('toc-backdrop');
@@ -277,6 +290,9 @@ async function handleHostMessage(msg) {
       break;
     case 'epub_check_failed':
       showCheckReportError(msg.error);
+      break;
+    case 'save_epub3_options':
+      requestSaveEpub3();
       break;
     case 'save_epub3_done':
       onSaveEpub3Done(msg);
@@ -664,9 +680,80 @@ function onTocApplyFailed(msg) {
   updateTxtTocEditorUi();
 }
 
+const SAVE_PRESETS = {
+  minimal: {
+    inline: false, legacy: false, embedded: false, css: false,
+    alt: false, remoteLinks: false, ncx: true,
+  },
+  standard: {
+    inline: true, legacy: true, embedded: true, css: true,
+    alt: true, remoteLinks: false, ncx: false,
+  },
+  strict: {
+    inline: true, legacy: true, embedded: true, css: true,
+    alt: true, remoteLinks: true, ncx: false,
+  },
+};
+
+function isSaveOptionsOpen() {
+  return !!(saveOptions && !saveOptions.classList.contains('hidden'));
+}
+
+function setSaveOptionControls(options) {
+  if (saveOptInline) saveOptInline.checked = !!options.inline;
+  if (saveOptLegacy) saveOptLegacy.checked = !!options.legacy;
+  if (saveOptEmbedded) saveOptEmbedded.checked = !!options.embedded;
+  if (saveOptCss) saveOptCss.checked = !!options.css;
+  if (saveOptAlt) saveOptAlt.checked = !!options.alt;
+  if (saveOptRemoteLinks) saveOptRemoteLinks.checked = !!options.remoteLinks;
+  if (saveOptNcx) saveOptNcx.checked = !!options.ncx;
+}
+
+function syncSaveOptionsFromPreset() {
+  if (!saveOptionsPreset) return;
+  const preset = SAVE_PRESETS[saveOptionsPreset.value] || SAVE_PRESETS.standard;
+  setSaveOptionControls(preset);
+}
+
+function openSaveOptions() {
+  if (!saveOptions) return;
+  if (saveOptionsPreset) {
+    saveOptionsPreset.value = 'standard';
+    syncSaveOptionsFromPreset();
+  }
+  saveOptions.classList.remove('hidden');
+  if (saveOptionsPreset) saveOptionsPreset.focus();
+}
+
+function closeSaveOptions() {
+  if (!saveOptions) return;
+  saveOptions.classList.add('hidden');
+  if (saveEpub3Btn && state.bookId != null) saveEpub3Btn.focus();
+}
+
+function readSaveOptions() {
+  return {
+    strip_inline_styles: !!(saveOptInline && saveOptInline.checked),
+    strip_legacy_markup: !!(saveOptLegacy && saveOptLegacy.checked),
+    strip_embedded_media: !!(saveOptEmbedded && saveOptEmbedded.checked),
+    sanitize_css: !!(saveOptCss && saveOptCss.checked),
+    fill_missing_alt: !!(saveOptAlt && saveOptAlt.checked),
+    strip_remote_links: !!(saveOptRemoteLinks && saveOptRemoteLinks.checked),
+    include_ncx: !!(saveOptNcx && saveOptNcx.checked),
+  };
+}
+
 function requestSaveEpub3() {
   if (state.bookId == null || state.saveEpub3Pending) return;
   if (!supportsEpub3Save()) return;
+  openSaveOptions();
+}
+
+function confirmSaveEpub3() {
+  if (state.bookId == null || state.saveEpub3Pending) return;
+  if (!supportsEpub3Save()) return;
+  const options = readSaveOptions();
+  closeSaveOptions();
   state.saveEpub3Pending = true;
   state.requestSeq += 1;
   state.saveEpub3RequestId = state.requestSeq;
@@ -676,6 +763,7 @@ function requestSaveEpub3() {
     request_id: state.saveEpub3RequestId,
     generation: state.generation,
     book_id: state.bookId,
+    options,
   });
 }
 
@@ -2730,6 +2818,7 @@ function showMainPage() {
   state.page = 0;
   state.pages = 1;
   state.loadingSection = false;
+  if (saveOptions) saveOptions.classList.add('hidden');
   closeToc({ restoreFocus: false });
   updateTocToggleVisibility();
   updateSaveEpub3Visibility();
@@ -3372,6 +3461,20 @@ function nextPage() {
 }
 
 window.addEventListener('keydown', (event) => {
+  if (isSaveOptionsOpen()) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeSaveOptions();
+    } else if (event.key === 'Tab') {
+      return;
+    } else if (!(event.metaKey || event.ctrlKey || event.altKey)) {
+      const tag = (event.target && event.target.tagName) ? event.target.tagName.toLowerCase() : '';
+      if (!['button', 'input', 'select', 'textarea'].includes(tag) || event.key !== 'Enter') {
+        event.preventDefault();
+      }
+    }
+    return;
+  }
   if (isCheckReportOpen()) {
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -3753,6 +3856,11 @@ if (txtTocPreview) txtTocPreview.addEventListener('click', requestTocPreview);
 if (txtTocApply) txtTocApply.addEventListener('click', requestTocApply);
 if (checkReportClose) checkReportClose.addEventListener('click', closeCheckReport);
 if (checkReportBackdrop) checkReportBackdrop.addEventListener('click', closeCheckReport);
+if (saveOptionsClose) saveOptionsClose.addEventListener('click', closeSaveOptions);
+if (saveOptionsCancel) saveOptionsCancel.addEventListener('click', closeSaveOptions);
+if (saveOptionsBackdrop) saveOptionsBackdrop.addEventListener('click', closeSaveOptions);
+if (saveOptionsConfirm) saveOptionsConfirm.addEventListener('click', confirmSaveEpub3);
+if (saveOptionsPreset) saveOptionsPreset.addEventListener('change', syncSaveOptionsFromPreset);
 if (settingsClose) settingsClose.addEventListener('click', closeSettings);
 if (settingsBackdrop) settingsBackdrop.addEventListener('click', closeSettings);
 if (settingsReset) settingsReset.addEventListener('click', () => queueSettings({ ...DEFAULT_SETTINGS }));

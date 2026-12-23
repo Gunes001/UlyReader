@@ -854,6 +854,32 @@ fn check_epub_audit(audit: &EpubAudit, checks: &mut Vec<CheckItem>) {
     }
     if !audit.has_dcterms_modified {
         issues.push("缺少 dcterms:modified 修改时间元数据".into());
+    } else if audit.dcterms_modified_invalid {
+        issues.push("dcterms:modified 不是单个 UTC 时间（应为 CCYY-MM-DDThh:mm:ssZ）".into());
+    }
+    if audit.missing_title {
+        issues.push("缺少必需的 dc:title 标题元数据".into());
+    }
+    if audit.missing_language {
+        issues.push("缺少必需的 dc:language 语言元数据".into());
+    }
+    if audit.missing_unique_identifier {
+        issues.push("缺少 unique-identifier，或其指向的标识符元素不存在".into());
+    }
+    if audit.duplicate_manifest_ids > 0 {
+        issues.push(format!(
+            "manifest 中有 {} 个重复的条目 id",
+            audit.duplicate_manifest_ids
+        ));
+    }
+    if audit.has_nav && audit.nav_without_toc {
+        issues.push("导航文档中没有 epub:type=\"toc\" 目录".into());
+    }
+    if audit.malformed_documents > 0 {
+        issues.push(format!(
+            "{} 个内容文档不是良构的 XHTML/XML",
+            audit.malformed_documents
+        ));
     }
     if audit.spine_legacy_docs > 0 {
         issues.push(format!(
@@ -967,6 +993,21 @@ fn check_epub_audit(audit: &EpubAudit, checks: &mut Vec<CheckItem>) {
     if audit.imgs_missing_alt > 0 {
         reasons.push(format!("{} 个缺少 alt 文本的图片", audit.imgs_missing_alt));
     }
+    if audit.duplicate_document_ids > 0 {
+        reasons.push(format!("{} 个文档内重复的 id/name", audit.duplicate_document_ids));
+    }
+    if audit.broken_resource_links > 0 {
+        reasons.push(format!(
+            "{} 个内部链接指向包内不存在的文件",
+            audit.broken_resource_links
+        ));
+    }
+    if audit.broken_fragments > 0 {
+        reasons.push(format!(
+            "{} 个片段链接找不到目标 id",
+            audit.broken_fragments
+        ));
+    }
 
     if reasons.is_empty() && !audit.scan_truncated {
         checks.push(item(
@@ -987,7 +1028,7 @@ fn check_epub_audit(audit: &EpubAudit, checks: &mut Vec<CheckItem>) {
                 "{}已扫描的部分未发现明显可清洗内容；未扫描部分仍可能包含脚本、内联样式、远程资源等，不能据此认定无需清洗。",
                 epub_scan_truncated_detail(audit)
             ),
-            "该上限用于控制检查时的内存与耗时，不代表文件损坏，也不影响阅读。可将 EPUB 拆分为较小的分卷后分别检查；另存为 EPUB3 会生成清理后的副本，但若副本仍超出上限，清洗项检查同样可能不完整。原文件不会被修改。",
+            "该上限用于控制检查时的内存与耗时，不代表文件损坏，也不影响阅读。仅当文件超出扫描上限（如超大分卷）时，可拆分为较小的分卷后分别检查；另存为 EPUB3 会生成清理后的副本，但若副本仍超出上限，清洗项检查同样可能不完整。原文件不会被修改。",
         ));
     } else {
         let mut message = format!("发现 {} 项可清理内容：{}。", reasons.len(), reasons.join("；"));
@@ -1064,6 +1105,48 @@ fn check_epub_package(audit: &EpubAudit, checks: &mut Vec<CheckItem>) {
         issues.push(format!(
             "{} 个内容文件未在 manifest 中声明",
             audit.undeclared_content_files
+        ));
+    }
+    if audit.missing_title {
+        issues.push("缺少必需的 dc:title 标题元数据".into());
+    }
+    if audit.missing_language {
+        issues.push("缺少必需的 dc:language 语言元数据".into());
+    }
+    if audit.has_dcterms_modified && audit.dcterms_modified_invalid {
+        issues.push("dcterms:modified 格式无效或出现多次".into());
+    }
+    if audit.duplicate_manifest_ids > 0 {
+        issues.push(format!(
+            "manifest 中有 {} 个重复的条目 id",
+            audit.duplicate_manifest_ids
+        ));
+    }
+    if audit.has_nav && audit.nav_without_toc {
+        issues.push("导航文档缺少 epub:type=\"toc\" 目录".into());
+    }
+    if audit.malformed_documents > 0 {
+        issues.push(format!(
+            "{} 个内容文档不是良构的 XHTML/XML",
+            audit.malformed_documents
+        ));
+    }
+    if audit.duplicate_document_ids > 0 {
+        issues.push(format!(
+            "{} 个文档内存在重复 id/name",
+            audit.duplicate_document_ids
+        ));
+    }
+    if audit.broken_resource_links > 0 {
+        issues.push(format!(
+            "{} 个内部链接指向不存在的包内文件",
+            audit.broken_resource_links
+        ));
+    }
+    if audit.broken_fragments > 0 {
+        issues.push(format!(
+            "{} 个片段链接找不到目标 id",
+            audit.broken_fragments
         ));
     }
 

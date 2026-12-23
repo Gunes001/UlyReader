@@ -691,6 +691,33 @@
     #reader-actions button.visible { display: inline-flex; }
     #reader-actions button:disabled { opacity: 0.55; cursor: default; }
     #reader-actions button svg { width: 14px; height: 14px; display: block; }
+    #save-options.hidden { display: none; }
+    #save-options { position: fixed; inset: 0; z-index: 42; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+    #save-options-backdrop { position: absolute; inset: 0; background: color-mix(in srgb, var(--reader-shadow) 24%, transparent); }
+    #save-options-card {
+      position: relative; width: min(560px, 100%); max-height: min(85vh, 720px);
+      background: var(--reader-background); color: var(--reader-text);
+      border: 1px solid var(--reader-rule); border-radius: 12px;
+      box-shadow: 0 10px 28px color-mix(in srgb, var(--reader-shadow) 22%, transparent);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    #save-options-card header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 16px 12px; border-bottom: 1px solid var(--reader-rule); flex: 0 0 auto;
+    }
+    #save-options-title { margin: 0; font-size: 15px; font-weight: 500; color: var(--reader-heading-primary); letter-spacing: 0.04em; }
+    #save-options-close, #save-options-cancel, #save-options-confirm {
+      font: inherit; font-size: 12px; border-radius: 6px; padding: 5px 10px; cursor: pointer;
+    }
+    #save-options-body { padding: 14px 16px; overflow-y: auto; font-size: 13px; line-height: 1.6; }
+    .save-options-note { margin: 0 0 12px; color: var(--reader-secondary); }
+    .save-options-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .save-options-row select { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid var(--reader-rule); border-radius: 6px; background: var(--reader-background); color: var(--reader-text); }
+    .save-options-checks { display: flex; flex-direction: column; gap: 8px; }
+    .save-options-checks label { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+    .save-options-checks input { margin-top: 3px; }
+    .save-options-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--reader-rule); }
+    #save-options-close:hover, #save-options-cancel:hover { color: var(--reader-text); border-color: var(--reader-rule-strong); }
     #check-report.hidden { display: none; }
     #check-report { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
     #check-report-backdrop { position: absolute; inset: 0; background: color-mix(in srgb, var(--reader-shadow) 24%, transparent); }
@@ -962,6 +989,39 @@
         <button id="check-report-close" type="button">关闭</button>
       </header>
       <div id="check-report-body"></div>
+    </section>
+  </div>
+  <div id="save-options" class="hidden" role="dialog" aria-modal="true" aria-labelledby="save-options-title">
+    <div id="save-options-backdrop"></div>
+    <section id="save-options-card">
+      <header>
+        <h2 id="save-options-title">另存为 EPUB3 · 清洗选项</h2>
+        <button id="save-options-close" type="button">取消</button>
+      </header>
+      <div id="save-options-body">
+        <p class="save-options-note">原文件不会被修改；只会把清理后的副本保存为新文件。脚本、内联事件、远程资源引用与不安全 CSS 始终会被移除。</p>
+        <label class="save-options-row">
+          <span>修复程度</span>
+          <select id="save-options-preset">
+            <option value="minimal">最小修复（尽量保留原样与排版）</option>
+            <option value="standard" selected>标准清洗（推荐）</option>
+            <option value="strict">严格清洗（额外移除外部链接）</option>
+          </select>
+        </label>
+        <div class="save-options-checks">
+          <label><input id="save-opt-inline" type="checkbox" checked> 移除内联样式（style 属性与 &lt;style&gt;）</label>
+          <label><input id="save-opt-legacy" type="checkbox" checked> 移除遗留表现属性（align、bgcolor 等）</label>
+          <label><input id="save-opt-embedded" type="checkbox" checked> 移除嵌入媒体/交互元素（iframe、表单、音视频等）</label>
+          <label><input id="save-opt-css" type="checkbox" checked> 严格清理 CSS（移除 @keyframes、厂商前缀、local() 等）</label>
+          <label><input id="save-opt-alt" type="checkbox" checked> 为缺少 alt 的图片补 alt=""</label>
+          <label><input id="save-opt-remote-links" type="checkbox"> 移除外部 http(s)/mailto 超链接（保留链接文字）</label>
+          <label><input id="save-opt-ncx" type="checkbox"> 附带旧版 NCX 目录（兼容旧阅读器）</label>
+        </div>
+      </div>
+      <footer class="save-options-actions">
+        <button id="save-options-cancel" type="button">取消</button>
+        <button id="save-options-confirm" type="button" class="primary">选择保存位置…</button>
+      </footer>
     </section>
   </div>
   <div id="overlay">
