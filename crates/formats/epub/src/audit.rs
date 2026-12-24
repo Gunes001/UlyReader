@@ -428,6 +428,8 @@ fn scan_xhtml(text: &str, audit: &mut EpubAudit, facts: &mut DocFacts) {
         }
 
         let mut has_alt = false;
+        let mut img_src: Option<&str> = None;
+        let mut img_alt: Option<&str> = None;
         let mut a = attr_start;
         while a < end {
             while a < end && (is_ws(bytes[a]) || bytes[a] == b'/') {
@@ -510,8 +512,12 @@ fn scan_xhtml(text: &str, audit: &mut EpubAudit, facts: &mut DocFacts) {
 
             if let Some(value) = value {
                 let value = value.trim();
-                if attr == "alt" && tag == "img" {
+                if tag == "img" && attr == "alt" {
                     has_alt = true;
+                    img_alt = orig_value;
+                }
+                if tag == "img" && attr == "src" {
+                    img_src = orig_value;
                 }
                 if matches!(attr, "href" | "src" | "xlink:href" | "poster" | "data" | "srcset") {
                     if attr == "href" && value.is_empty() {
@@ -538,8 +544,18 @@ fn scan_xhtml(text: &str, audit: &mut EpubAudit, facts: &mut DocFacts) {
                 }
             }
         }
-        if tag == "img" && !has_alt {
-            audit.imgs_missing_alt = audit.imgs_missing_alt.saturating_add(1);
+        if tag == "img" {
+            if !has_alt {
+                audit.imgs_missing_alt = audit.imgs_missing_alt.saturating_add(1);
+            }
+            if let (Some(src), Some(alt)) = (img_src, img_alt) {
+                if crate::math_convert::is_legacy_math_raster_src(src)
+                    && uly_core::is_math_image_alt(&crate::math_convert::decode_latex_alt(alt))
+                {
+                    audit.legacy_raster_math_images =
+                        audit.legacy_raster_math_images.saturating_add(1);
+                }
+            }
         }
         pos = end + 1;
     }

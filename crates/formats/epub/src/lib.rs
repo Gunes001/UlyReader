@@ -11,6 +11,7 @@ use zip::read::ZipFile;
 use zip::{CompressionMethod, ZipArchive};
 
 mod audit;
+mod math_convert;
 mod save;
 mod svg;
 
@@ -359,12 +360,19 @@ pub struct EpubSource {
     sections: Vec<SectionEntry>,
     path_to_section: HashMap<String, SectionId>,
     manifest: HashMap<String, ManifestItem>,
+    /// Unique lowercase manifest path fallback for books with case-mismatched
+    /// relative references (e.g. `images/cover.jpg` vs `Images/cover.jpg`).
+    manifest_casefold: HashMap<String, String>,
     manifest_order: Vec<String>,
     obfuscated_fonts: HashMap<String, FontObfuscation>,
     resources: Vec<ResourceStore>,
     path_to_resource: HashMap<String, ResourceId>,
     opf_dir: String,
     reading_start: SectionId,
+    /// First body-matter section (guide `text`/landmarks `bodymatter`), kept
+    /// separately from the opening section so saved EPUB3 landmarks still
+    /// point at body content rather than a cover page.
+    body_start: SectionId,
     title_from_metadata: bool,
     author_from_metadata: bool,
     outline_raw: usize,
@@ -558,6 +566,59 @@ impl EpubSource {
             );
         }
 
+        let mut manifest_casefold: HashMap<String, String> = HashMap::new();
+        let mut ambiguous_casefold: HashSet<String> = HashSet::new();
+        for path in manifest.keys() {
+            let lower = path.to_lowercase();
+            if manifest_casefold.insert(lower.clone(), path.clone()).is_some() {
+                ambiguous_casefold.insert(lower);
+            }
+        }
+        for key in ambiguous_casefold {
+            manifest_casefold.remove(&key);
+        }
+
+        // Cover documents are part of the reading order and are the default
+        // opening page when present. Identify them from guide/landmark cover
+        // references, manifest cover-image entries, and conventional names so
+        // a cover marked linear="no" is still shown.
+        let mut cover_paths: HashSet<String> = HashSet::new();
+        for (path, item) in &manifest {
+            if item.properties.split_whitespace().any(|p| p == "cover-image") {
+                cover_paths.insert(path.clone());
+            }
+        }
+        if let Some(guide) = opf_doc.descendants().find(|n| n.is_element() && n.tag_name().name() == "guide") {
+            for reference in guide.children().filter(|n| n.is_element() && n.tag_name().name() == "reference") {
+                if reference.attribute("type").unwrap_or("").eq_ignore_ascii_case("cover") {
+                    if let Some(href) = reference.attribute("href") {
+                        if let Some(resolved) = resolve_href_path(&opf_path, href) {
+                            cover_paths.insert(resolved);
+                        }
+                    }
+                }
+            }
+        }
+        let nav_path = manifest_order
+            .iter()
+            .find(|p| {
+                manifest
+                    .get(*p)
+                    .map(|m| m.properties.split_whitespace().any(|prop| prop == "nav"))
+                    .unwrap_or(false)
+            })
+            .cloned();
+        if let Some(nav_path) = nav_path.as_ref() {
+            if let Ok(bytes) = archive.read_capped(nav_path, limits.xml_bytes_max) {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Ok(doc) = parse_xml_doc(&text) {
+                    for path in find_epub3_landmark_paths(&doc, nav_path, &["cover"]) {
+                        cover_paths.insert(path);
+                    }
+                }
+            }
+        }
+
         // --- spine ---
         let mut candidates: Vec<(String, String)> = Vec::new(); // (archive_path, media_type)
         let mut spine_legacy_docs = 0usize;
@@ -571,15 +632,16 @@ impl EpubSource {
                 if !by_id.contains_key(idref) {
                     unresolved_spine_idrefs = unresolved_spine_idrefs.saturating_add(1);
                 }
-                if itemref.attribute("linear").map(|v| v.eq_ignore_ascii_case("no")).unwrap_or(false) {
-                    continue;
-                }
                 let Some(path) = by_id.get(idref) else {
                     continue;
                 };
                 let Some(item) = manifest.get(path) else {
                     continue;
                 };
+                let is_cover = spine_item_is_cover(path, &manifest, &cover_paths);
+                if itemref.attribute("linear").map(|v| v.eq_ignore_ascii_case("no")).unwrap_or(false) && !is_cover {
+                    continue;
+                }
                 let mt = item.media_type.as_str();
                 if mt != "application/xhtml+xml" && mt != "image/svg+xml" {
                     spine_legacy_docs = spine_legacy_docs.saturating_add(1);
@@ -591,41 +653,11 @@ impl EpubSource {
                 {
                     continue;
                 }
-                if item.properties.split_whitespace().any(|p| p == "nav") {
-                    // Skip TOC-only nav pages, but keep hybrid title pages whose
-                    // body has real content outside <nav> (e.g. canvas fallback).
-                    let has_reading_content = archive
-                        .read_capped(path, limits.xml_bytes_max)
-                        .ok()
-                        .map(|bytes| {
-                            let text = String::from_utf8_lossy(&bytes);
-                            nav_item_has_reading_content(&text)
-                        })
-                        .unwrap_or(false);
-                    if !has_reading_content {
-                        continue;
-                    }
-                }
+                // EPUB 3 `properties="nav"` documents in the spine are real
+                // reading-order pages (typically the visible Contents page in
+                // print-equivalent books). Keep them; the TOC is still exposed
+                // through the reader's TOC panel as well.
                 candidates.push((path.clone(), item.media_type.clone()));
-            }
-        }
-        if candidates.len() > 1 {
-            // Standalone SVG cover pages are part of the fixed-layout reading
-            // order (and usually linked from the TOC), so only skip a leading
-            // XHTML cover document when a following content section exists.
-            // Only drop obvious covers; title pages may contain real content
-            // (e.g. scripted demos / navigation) and must remain readable.
-            let first_is_svg = candidates[0].1.eq_ignore_ascii_case("image/svg+xml");
-            let first_lower = format!(
-                "{} {}",
-                candidates[0].0.to_lowercase(),
-                manifest
-                    .get(&candidates[0].0)
-                    .map(|m| m.id.to_lowercase())
-                    .unwrap_or_default()
-            );
-            if !first_is_svg && first_lower.contains("cover") {
-                candidates.remove(0);
             }
         }
         if candidates.is_empty() {
@@ -639,20 +671,32 @@ impl EpubSource {
             sections.push(SectionEntry { archive_path: path, media_type });
         }
 
-        // --- reading start: guide reference text/bodymatter, else first section ---
-        let mut reading_start = SectionId(0);
+        // Opening starts at the cover page when the book has one, otherwise at
+        // the first spine page. Body-matter landmarks/guide targets are kept
+        // separately for saved EPUB3 navigation.
+        let reading_start = sections
+            .iter()
+            .position(|s| spine_item_is_cover(&s.archive_path, &manifest, &cover_paths))
+            .map(|idx| SectionId(idx as u32))
+            .unwrap_or(SectionId(0));
+
+        let default_body_start = sections
+            .iter()
+            .position(|s| !spine_item_is_cover(&s.archive_path, &manifest, &cover_paths))
+            .map(|idx| SectionId(idx as u32))
+            .unwrap_or(SectionId(0));
+        let mut body_start = default_body_start;
+        let mut body_from_guide = false;
         if let Some(guide) = opf_doc.descendants().find(|n| n.is_element() && n.tag_name().name() == "guide") {
             for reference in guide.children().filter(|n| n.is_element() && n.tag_name().name() == "reference") {
                 let ty = reference.attribute("type").unwrap_or("").to_ascii_lowercase();
                 if ty == "text" || ty == "bodymatter" {
                     if let Some(href) = reference.attribute("href") {
-                        let (path_raw, _) = split_href(href.trim());
-                        if let Ok(decoded) = percent_decode_str(path_raw).decode_utf8() {
-                            if let Some(resolved) = resolve_relative(&opf_path, &decoded) {
-                                if let Some(id) = path_to_section.get(&resolved) {
-                                    reading_start = *id;
-                                    break;
-                                }
+                        if let Some(resolved) = resolve_href_path(&opf_path, href) {
+                            if let Some(id) = path_to_section.get(&resolved) {
+                                body_start = *id;
+                                body_from_guide = true;
+                                break;
                             }
                         }
                     }
@@ -663,15 +707,6 @@ impl EpubSource {
         // --- TOC: EPUB3 nav document preferred; NCX fallback (best effort) ---
         let mut toc: Vec<TocItem> = Vec::new();
         let mut outline_stats = OutlineStats::default();
-        let nav_path = manifest_order
-            .iter()
-            .find(|p| {
-                manifest
-                    .get(*p)
-                    .map(|m| m.properties.split_whitespace().any(|prop| prop == "nav"))
-                    .unwrap_or(false)
-            })
-            .cloned();
         let mut ncx_path: Option<String> = None;
         if let Some(spine) = opf_doc.descendants().find(|n| n.is_element() && n.tag_name().name() == "spine") {
             if let Some(toc_id) = spine.attribute("toc") {
@@ -705,9 +740,9 @@ impl EpubSource {
                         outline_stats = nav_stats;
                     }
                     // Landmarks are parsed regardless of whether the TOC came from nav.
-                    if reading_start.0 == 0 {
+                    if !body_from_guide {
                         if let Some(start) = find_epub3_landmark_start(&doc, &nav_path, &path_to_section) {
-                            reading_start = start;
+                            body_start = start;
                         }
                     }
                 }
@@ -769,12 +804,14 @@ impl EpubSource {
             sections,
             path_to_section,
             manifest,
+            manifest_casefold,
             manifest_order,
             obfuscated_fonts: encryption.obfuscated_fonts,
             resources: Vec::new(),
             path_to_resource: HashMap::new(),
             opf_dir,
             reading_start,
+            body_start,
             title_from_metadata,
             author_from_metadata,
             outline_raw: outline_stats.raw,
@@ -1075,12 +1112,42 @@ fn collect_epub3_nav_toc(
     }
 }
 
-fn find_epub3_landmark_start(
+fn resolve_href_path(base_file: &str, href: &str) -> Option<String> {
+    let (path_raw, _) = split_href(href.trim());
+    let decoded = percent_decode_str(path_raw).decode_utf8().ok()?;
+    resolve_relative(base_file, &decoded)
+}
+
+fn has_cover_name(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| token == "cover" || token.contains("封面"))
+}
+
+fn spine_item_is_cover(
+    path: &str,
+    manifest: &HashMap<String, ManifestItem>,
+    cover_paths: &HashSet<String>,
+) -> bool {
+    if cover_paths.contains(path) {
+        return true;
+    }
+    if has_cover_name(path) {
+        return true;
+    }
+    manifest
+        .get(path)
+        .map(|item| has_cover_name(&item.id))
+        .unwrap_or(false)
+}
+
+fn find_epub3_landmark_paths(
     doc: &roxmltree::Document<'_>,
     nav_path: &str,
-    path_to_section: &HashMap<String, SectionId>,
-) -> Option<SectionId> {
-    let nav = doc
+    wanted_types: &[&str],
+) -> Vec<String> {
+    let Some(nav) = doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "nav")
         .find(|n| {
@@ -1089,24 +1156,37 @@ fn find_epub3_landmark_start(
                 .map(|v| v.split_whitespace().any(|t| t.eq_ignore_ascii_case("landmarks")))
                 .unwrap_or(false)
                 || n.attribute("role").map(|v| v.eq_ignore_ascii_case("doc-landmarks")).unwrap_or(false)
-        })?;
+        })
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     for a in nav.descendants().filter(|n| n.is_element() && n.tag_name().name() == "a") {
         let epub_type = a
             .attribute(("http://www.idpf.org/2007/ops", "type"))
             .or_else(|| a.attribute("epub:type"))
             .unwrap_or("");
-        let is_body = epub_type
+        let matches = epub_type
             .split_whitespace()
-            .any(|t| matches!(t.to_ascii_lowercase().as_str(), "bodymatter" | "text" | "start"));
-        if !is_body {
+            .any(|t| wanted_types.iter().any(|w| t.eq_ignore_ascii_case(w)));
+        if !matches {
             continue;
         }
         let Some(href) = a.attribute("href") else { continue; };
-        let (path_raw, frag) = split_href(href.trim());
-        let Ok(decoded) = percent_decode_str(path_raw).decode_utf8() else { continue; };
-        let Some(resolved) = resolve_relative(nav_path, &decoded) else { continue; };
+        if let Some(resolved) = resolve_href_path(nav_path, href) {
+            out.push(resolved);
+        }
+    }
+    out
+}
+
+fn find_epub3_landmark_start(
+    doc: &roxmltree::Document<'_>,
+    nav_path: &str,
+    path_to_section: &HashMap<String, SectionId>,
+) -> Option<SectionId> {
+    for resolved in find_epub3_landmark_paths(doc, nav_path, &["bodymatter", "text", "start"]) {
         if let Some(id) = path_to_section.get(&resolved) {
-            let _ = frag; // start is section-level; fragment jump handled elsewhere
             return Some(*id);
         }
     }
@@ -1116,63 +1196,22 @@ fn find_epub3_landmark_start(
 fn nav_text(node: roxmltree::Node<'_, '_>) -> String {
     let mut out = String::new();
     for t in node.descendants().filter(|n| n.is_text()) {
+        // MathML `<annotation>`/`<annotation-xml>` hold non-rendered fallback
+        // payloads (for example TeX source); they are not visible label text.
+        if t.ancestors().any(|a| {
+            a.is_element()
+                && matches!(a.tag_name().name(), "annotation" | "annotation-xml")
+        }) {
+            continue;
+        }
         if let Some(text) = t.text() {
-            if !out.is_empty() { out.push(' '); }
+            // Preserve only the whitespace present in the source. Inventing a
+            // space between adjacent text nodes splits inline MathML tokens
+            // such as `<mi>k</mi><mi>x</mi>` into "k x".
             out.push_str(text);
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// A `properties="nav"` spine item is normally a table of contents and should
-/// stay out of reading progression. Some books, though, mark a real title page
-/// as nav because it also carries the TOC. Keep those only when they have
-/// substantive body text outside navigation/TOC headings.
-fn nav_item_has_reading_content(text: &str) -> bool {
-    fn is_toc_heading(text: &str) -> bool {
-        let lower = text.trim().to_lowercase();
-        matches!(
-            lower.as_str(),
-            "contents"
-                | "content"
-                | "table of contents"
-                | "toc"
-                | "目录"
-                | "目錄"
-                | "目次"
-                | "index"
-        )
-    }
-
-    let Ok(doc) = parse_xml_doc(text) else {
-        return false;
-    };
-    let Some(body) = doc
-        .descendants()
-        .find(|n| n.is_element() && n.tag_name().name() == "body")
-    else {
-        return false;
-    };
-    body.descendants().filter(|n| n.is_text()).any(|node| {
-        let Some(value) = node.text() else {
-            return false;
-        };
-        if value.trim().is_empty() {
-            return false;
-        }
-        for ancestor in node.ancestors().filter(|n| n.is_element()) {
-            let tag = ancestor.tag_name().name();
-            if matches!(tag, "nav" | "script" | "style" | "title" | "head") {
-                return false;
-            }
-            if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-                && is_toc_heading(&nav_text(ancestor))
-            {
-                return false;
-            }
-        }
-        true
-    })
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -1184,6 +1223,30 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+impl EpubSource {
+    fn manifest_path(&self, resolved: &str) -> Option<(String, String)> {
+        if let Some(item) = self.manifest.get(resolved) {
+            return Some((resolved.to_string(), item.media_type.clone()));
+        }
+        let fallback = self.manifest_casefold.get(&resolved.to_lowercase())?;
+        let item = self.manifest.get(fallback)?;
+        Some((fallback.clone(), item.media_type.clone()))
+    }
+
+    fn resolve_manifest_reference(&self, base_file: &str, decoded_href: &str) -> Option<(String, String)> {
+        resolve_relative(base_file, decoded_href)
+            .and_then(|resolved| self.manifest_path(&resolved))
+            .or_else(|| {
+                let opf_base = if self.opf_dir.is_empty() {
+                    "package.opf".to_string()
+                } else {
+                    format!("{}/package.opf", self.opf_dir)
+                };
+                resolve_relative(&opf_base, decoded_href).and_then(|alt| self.manifest_path(&alt))
+            })
+    }
 }
 
 impl PublicationSource for EpubSource {
@@ -1214,13 +1277,12 @@ impl PublicationSource for EpubSource {
         let Ok(decoded) = percent_decode_str(path_raw).decode_utf8() else {
             return ResolveOutcome::Rejected;
         };
-        let Some(resolved) = resolve_relative(&base.0, &decoded) else {
+        if resolve_relative(&base.0, &decoded).is_none() {
             return ResolveOutcome::Rejected;
-        };
-        let Some(item) = self.manifest.get(&resolved) else {
+        }
+        let Some((resolved, mime)) = self.resolve_manifest_reference(&base.0, &decoded) else {
             return ResolveOutcome::Missing;
         };
-        let mime = item.media_type.clone();
         let kind = if image_mime_allowed(&mime) {
             ResourceKind::Image
         } else if mime == "text/css" {
@@ -1384,3 +1446,21 @@ fn _opf_dir_use(s: &EpubSource) -> &str {
 }
 
 uly_format_api::export_format!(EpubSource);
+
+#[cfg(test)]
+mod tests {
+    use super::nav_text;
+
+    #[test]
+    fn nav_text_ignores_mathml_annotations_and_preserves_inline_adjacency() {
+        let xml = concat!(
+            r#"<a xmlns="http://www.w3.org/1999/xhtml">"#,
+            r#"<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mi>x</mi></mrow>"#,
+            r#"<annotation encoding="application/x-tex">kx</annotation></semantics></math>"#,
+            r#" or <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi>"#,
+            r#"<annotation encoding="application/x-tex">y</annotation></semantics></math> and <em>text</em></a>"#,
+        );
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        assert_eq!(nav_text(doc.root_element()), "kx or y and text");
+    }
+}

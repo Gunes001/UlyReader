@@ -81,6 +81,7 @@ fn print_help() {
       --gap <em>                   0.0..1.8
       --tracking <em>              -0.02..0.2
       --background <id>            warm (默认) | dark | eye-care | green | white
+      --color-mode <mode>          publisher (默认，遵循出版方配色) | theme (主题主导映射)
       --reset                      恢复默认设置
       --json                       以 JSON 输出设置（默认即 JSON）
   ulyreader --help                 显示本帮助
@@ -625,6 +626,8 @@ fn cmd_save(args: &[String]) -> i32 {
             "--keep-embedded-fallback" => clean.strip_embedded_media = false,
             "--lenient-css" => clean.sanitize_css = false,
             "--no-alt" => clean.fill_missing_alt = false,
+            "--no-legacy-math" => clean.convert_legacy_math = false,
+            "--legacy-math" => clean.convert_legacy_math = true,
             "--strip-remote-links" => clean.strip_remote_links = true,
             "--ncx" => clean.include_ncx = true,
             "--no-ncx" => clean.include_ncx = false,
@@ -776,6 +779,15 @@ fn cmd_settings(args: &[String]) -> i32 {
                     return 2;
                 };
                 settings.background = bg;
+                modified = true;
+            }
+            "--color-mode" => {
+                let Some(v) = take_value(&mut i, "--color-mode") else { return 2 };
+                let Some(mode) = ColorMode::parse(&v) else {
+                    eprintln!("错误：未知颜色策略 `{v}`（可选：publisher / theme）");
+                    return 2;
+                };
+                settings.color_mode = mode;
                 modified = true;
             }
             other => {

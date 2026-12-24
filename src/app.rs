@@ -911,7 +911,7 @@ pub fn run_with_book(initial_book: Option<PathBuf>) -> Result<(), Box<dyn std::e
                             send_json(&webview, &json!({ "type": "focus_mode_changed", "enabled": false }));
                         }
                     }
-                    WorkerMsg::SectionReady { generation: g, book_id, document, .. } => {
+                    WorkerMsg::SectionReady { generation: g, book_id, document, layout_only: false, .. } => {
                         if let Some(book) = current_book.as_mut() {
                             if book.generation == *g && book.book_id == *book_id {
                                 book.section_lang = document.lang.clone();
@@ -1519,7 +1519,7 @@ fn plain_response(status: u16, mime: &'static str, body: &'static str) -> Respon
 
 enum WorkerCmd {
     Open { request_id: u64, path: PathBuf },
-    LoadSection { generation: u64, book_id: u64, section: SectionId, target: Option<Locator> },
+    LoadSection { generation: u64, book_id: u64, section: SectionId, target: Option<Locator>, layout_only: bool },
     ProbeSection { generation: u64, book_id: u64, section: SectionId },
     RequestResources { generation: u64, book_id: u64, ids: Vec<ResourceId>, widths: HashMap<u32, u32> },
     SaveEpub3As { request_id: u64, generation: u64, book_id: u64, path: PathBuf, options: EpubCleanOptions },
@@ -1540,8 +1540,8 @@ enum UserEvent {
 enum WorkerMsg {
     BookOpened { request_id: u64, generation: u64, book_id: u64, format: String, info: PublicationInfo, section_count: u32, start: SectionId, path: PathBuf, toc_rules: Vec<TocRuleInfo> },
     OpenFailed { request_id: u64, generation: u64, error: UserError },
-    SectionReady { generation: u64, book_id: u64, document: SectionDocument, target: Option<Locator> },
-    SectionFailed { generation: u64, book_id: u64, section: SectionId, error: UserError },
+    SectionReady { generation: u64, book_id: u64, document: SectionDocument, target: Option<Locator>, layout_only: bool },
+    SectionFailed { generation: u64, book_id: u64, section: SectionId, error: UserError, layout_only: bool },
     SectionProbed { generation: u64, book_id: u64, section: SectionId, resource_id: ResourceId, width: u32, height: u32 },
     ResourcesReady { generation: u64, book_id: u64, ready: Vec<ResourceId>, failed: Vec<ResourceFailure>, media: Vec<ResourceMedia>, widths: HashMap<u32, u32> },
     SaveEpub3Done { request_id: u64, generation: u64, book_id: u64, path: PathBuf, bytes: u64 },
@@ -1705,12 +1705,12 @@ fn worker_loop(
                     }
                 }
             }
-            WorkerCmd::LoadSection { generation: g, book_id: b, section, target } => {
+            WorkerCmd::LoadSection { generation: g, book_id: b, section, target, layout_only } => {
                 if g != generation || b != book_id {
                     continue;
                 }
                 let Some(src) = source.as_mut() else {
-                    emit(&proxy, WorkerMsg::SectionFailed { generation, book_id, section, error: UserError::new("no_book", "没有打开的书。", None) });
+                    emit(&proxy, WorkerMsg::SectionFailed { generation, book_id, section, error: UserError::new("no_book", "没有打开的书。", None), layout_only });
                     continue;
                 };
                 let result = src
@@ -1746,10 +1746,10 @@ fn worker_loop(
                             }
                         }
                         normalized.document.fonts_ready = ready_fonts;
-                        emit(&proxy, WorkerMsg::SectionReady { generation, book_id, document: normalized.document, target });
+                        emit(&proxy, WorkerMsg::SectionReady { generation, book_id, document: normalized.document, target, layout_only });
                     }
                     Err((error, _)) => {
-                        emit(&proxy, WorkerMsg::SectionFailed { generation, book_id, section, error });
+                        emit(&proxy, WorkerMsg::SectionFailed { generation, book_id, section, error, layout_only });
                     }
                 }
             }
@@ -2101,7 +2101,14 @@ enum UiToHost {
     OpenLibraryItem { request_id: u64, id: String },
     FavoriteAdd { id: String },
     FavoriteRemove { id: String },
-    LoadSection { generation: u64, book_id: u64, section: SectionId, target: Option<Locator> },
+    LoadSection {
+        generation: u64,
+        book_id: u64,
+        section: SectionId,
+        target: Option<Locator>,
+        #[serde(default)]
+        layout_only: bool,
+    },
     ProbeSection { generation: u64, book_id: u64, section: SectionId },
     RequestResources {
         generation: u64,
@@ -2212,8 +2219,8 @@ fn handle_ipc(
             }
             send_library_snapshot(webview, library);
         }
-        UiToHost::LoadSection { generation: g, book_id, section, target } => {
-            let _ = worker_tx.send(WorkerCmd::LoadSection { generation: g, book_id, section, target });
+        UiToHost::LoadSection { generation: g, book_id, section, target, layout_only } => {
+            let _ = worker_tx.send(WorkerCmd::LoadSection { generation: g, book_id, section, target, layout_only });
         }
         UiToHost::ProbeSection { generation: g, book_id, section } => {
             let _ = worker_tx.send(WorkerCmd::ProbeSection { generation: g, book_id, section });
@@ -2467,7 +2474,7 @@ fn handle_worker_msg(
             }
             send_json(webview, &json!({ "type": "open_failed", "request_id": request_id, "error": error }));
         }
-        WorkerMsg::SectionReady { generation: g, book_id, document, target } => {
+        WorkerMsg::SectionReady { generation: g, book_id, document, target, layout_only } => {
             if debug_enabled() {
                 eprintln!(
                     "[section] ready gen={g} section={} html={}B css={}B resources={} target={:?}",
@@ -2488,9 +2495,10 @@ fn handle_worker_msg(
                 "document": document,
                 "target": target,
                 "typography_plan": typography_plan,
+                "layout_only": layout_only,
             }));
         }
-        WorkerMsg::SectionFailed { generation: g, book_id, section, error } => {
+        WorkerMsg::SectionFailed { generation: g, book_id, section, error, layout_only } => {
             if debug_enabled() {
                 eprintln!("[section] failed gen={g} section={} code={} message={:?}", section.0, error.code, error.message);
             }
@@ -2500,6 +2508,7 @@ fn handle_worker_msg(
                 "book_id": book_id,
                 "section": section,
                 "error": error,
+                "layout_only": layout_only,
             }));
         }
         WorkerMsg::SectionProbed { generation: g, book_id, section, resource_id, width, height } => {

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+pub mod mathml;
+pub use mathml::normalize_mathml_tables;
 pub mod typography;
 pub use typography::*;
 
@@ -184,6 +186,9 @@ pub struct EpubAudit {
     pub css_empty_urls: usize,
     /// `<img>` elements without an `alt` attribute (accessibility).
     pub imgs_missing_alt: usize,
+    /// Legacy raster math formulas: bitmap `<img>` (GIF/PNG/JPEG/WebP) carrying
+    /// LaTeX-like `alt` text from TeX4ht/Calibre conversions, convertible to MathML.
+    pub legacy_raster_math_images: usize,
 
     // Additional structural/semantic checks (metadata, XML, ids, links).
     /// Required `dc:title` missing or empty (OPF_041/042).
@@ -515,6 +520,32 @@ impl ThemeId {
     }
 }
 
+/// How publisher colors (text, backgrounds, borders) interact with the reading theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColorMode {
+    /// Honor the publication's own palette (default).
+    Publisher,
+    /// Map publication colors onto the active reading theme's roles.
+    Theme,
+}
+
+impl Default for ColorMode {
+    fn default() -> Self {
+        ColorMode::Publisher
+    }
+}
+
+impl ColorMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "publisher" => Some(ColorMode::Publisher),
+            "theme" => Some(ColorMode::Theme),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReaderSettings {
     /// Font id from `font_options()`: "songti" (default) | "source-serif" | "wenkai" | "kaiti" | "pingfang".
@@ -524,6 +555,9 @@ pub struct ReaderSettings {
     pub paragraph_gap_em: f32,
     pub letter_spacing_em: f32,
     pub background: ThemeId,
+    /// Publisher color policy; defaults to following the publication palette.
+    #[serde(default)]
+    pub color_mode: ColorMode,
     /// Explicit first-line indent; `None` follows the section language profile.
     #[serde(default)]
     pub paragraph_indent_em: Option<f32>,
@@ -549,6 +583,7 @@ impl Default for ReaderSettings {
             paragraph_gap_em: 0.6,
             letter_spacing_em: 0.03,
             background: ThemeId::Warm,
+            color_mode: ColorMode::Publisher,
             paragraph_indent_em: None,
             text_align: None,
             typography_overrides: Some(TypographyOverrides::default()),
@@ -1087,6 +1122,9 @@ pub struct EpubCleanOptions {
     pub strip_remote_links: bool,
     /// Also emit a legacy NCX table of contents for older reading systems.
     pub include_ncx: bool,
+    /// Convert legacy raster math formulas (bitmap `<img>` with LaTeX `alt`)
+    /// into MathML. Formulas that cannot be parsed safely keep their image.
+    pub convert_legacy_math: bool,
 }
 
 impl Default for EpubCleanOptions {
@@ -1099,6 +1137,7 @@ impl Default for EpubCleanOptions {
             fill_missing_alt: true,
             strip_remote_links: false,
             include_ncx: false,
+            convert_legacy_math: true,
         }
     }
 }
@@ -1114,6 +1153,7 @@ impl EpubCleanOptions {
             fill_missing_alt: false,
             strip_remote_links: false,
             include_ncx: true,
+            convert_legacy_math: false,
         }
     }
 
@@ -1444,4 +1484,39 @@ impl PublicationSource for Box<dyn PublicationSource> {
     ) -> Result<TocApplyResult, FormatError> {
         (**self).apply_toc(options, limits, anchor_section)
     }
+}
+
+/// Detect `alt` text describing a legacy raster formula/table image. Many
+/// EPUB2 math books (notably TeX4ht/Calibre conversions) store formulas as GIFs
+/// with a LaTeX-like `alt` (sometimes with plain math syntax and no backslash)
+/// or a `{%}`/`{}` placeholder. Shared by the reader's image sizing, the EPUB
+/// audit, and the EPUB3 MathML conversion so all three agree on detection.
+pub fn is_math_image_alt(alt: &str) -> bool {
+    let trimmed = alt.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 512 {
+        return false;
+    }
+    if trimmed == "{%}" || trimmed == "{}" {
+        return true;
+    }
+    if trimmed.contains('\\') {
+        return true;
+    }
+    let mut has_math_operator = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch.is_ascii_whitespace() {
+            continue;
+        }
+        match ch {
+            '^' | '_' | '=' | '|' | '+' | '*' | '/' | '<' | '>' => {
+                has_math_operator = true;
+            }
+            '-' | '(' | ')' | '[' | ']' | '{' | '}' | '.' | ',' | ';' | ':' | '\'' | '"'
+            | '~' | '%' | '!' | '&' => {}
+            // Non-ASCII prose (CJK etc.) means this is an ordinary image
+            // description, not a formula.
+            _ => return false,
+        }
+    }
+    has_math_operator
 }

@@ -15,5 +15,6 @@ ammonia = "4.2"
 cssparser = "0.38"
 encoding_rs = { workspace = true }
 percent-encoding = { workspace = true }
+latex2mathml = { workspace = true }
 roxmltree = { workspace = true }
 zip = { workspace = true }

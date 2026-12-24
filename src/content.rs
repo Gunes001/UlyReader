@@ -57,6 +57,7 @@ pub fn normalize_section(
     let preprocessed_html = simplify_mathml_maction(&preprocessed_html);
     let preprocessed_html = flatten_mathml_token_children(&preprocessed_html);
     let preprocessed_html = expand_mathml_mfenced(&preprocessed_html);
+    let preprocessed_html = crate::core::normalize_mathml_tables(&preprocessed_html);
 
     // --- collect CSS before HTML sanitization strips <style>/<link> ---
     let mut css_inputs: Vec<(String, ResourceBase)> = Vec::new();
@@ -197,6 +198,13 @@ pub fn normalize_section(
                 ProbeOutcome::Unknown => (600, 400, false),
             };
             let inline_note_icon = is_inline_note_icon(&src, w, h);
+            let alt = el.get_attribute("alt").unwrap_or_default();
+            // Legacy EPUBs often ship formulas as low-resolution raster images
+            // whose alt text carries the TeX/math source. Keep those at native
+            // device-pixel density in the reader instead of upscaling them into
+            // a soft derivative (which also lets the frontend keep inline
+            // formulas in the text flow).
+            let math_image = !fixed && !vector && !inline_note_icon && is_math_image_alt(&alt);
             let id = res.id;
             el.remove_attribute("src");
             el.remove_attribute("width");
@@ -210,6 +218,9 @@ pub fn normalize_section(
             let _ = el.set_attribute("data-uly-nh", &h.to_string());
             if inline_note_icon {
                 let _ = el.set_attribute("data-uly-note-ref", "1");
+            }
+            if math_image {
+                let _ = el.set_attribute("data-uly-math", "1");
             }
             if vector {
                 let _ = el.set_attribute("data-uly-svg", "1");
@@ -614,9 +625,372 @@ fn fixed_svg_style_value_safe(value: &str) -> bool {
     })
 }
 
+fn color_keyword_pass_through(lower: &str) -> bool {
+    matches!(
+        lower,
+        "transparent" | "currentcolor" | "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    )
+}
+
+fn color_value_safe(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v.len() > 64 {
+        return false;
+    }
+    let lower = v.to_ascii_lowercase();
+    for bad in ["url(", "var(", "env(", "expression", "javascript:", "behavior", "calc(", "attr("] {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    if let Some(hex) = lower.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    for prefix in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        if lower.starts_with(prefix) {
+            if !lower.ends_with(')') {
+                return false;
+            }
+            let inner = &lower[prefix.len()..lower.len() - 1];
+            return !inner.is_empty()
+                && inner.len() <= 60
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ' ' | ',' | '.' | '%' | '/' | '+' | '-'));
+        }
+    }
+    color_keyword_pass_through(&lower)
+        || (lower.len() <= 32 && lower.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
+}
+
+fn transform_color(value: &str, var_name: &str, fixed: bool) -> Option<String> {
+    if !color_value_safe(value) {
+        return None;
+    }
+    let v = value.trim();
+    if fixed || color_keyword_pass_through(&v.to_ascii_lowercase()) {
+        return Some(v.to_string());
+    }
+    Some(format!("var({var_name}, {v})"))
+}
+
+fn split_css_value_tokens(value: &str) -> Option<Vec<&str>> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut depth = 0i32;
+    for (i, ch) in value.char_indices() {
+        if ch.is_control() || matches!(ch, '\\' | '{' | '}' | ';' | '"' | '\'') {
+            return None;
+        }
+        match ch {
+            '(' => {
+                depth += 1;
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() {
+                    tokens.push(&value[s..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if let Some(s) = start {
+        tokens.push(&value[s..]);
+    }
+    if tokens.is_empty() || tokens.len() > 8 {
+        return None;
+    }
+    Some(tokens)
+}
+
+fn token_number_unit(token: &str) -> Option<(f64, String)> {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mut num = String::new();
+    let mut unit = String::new();
+    for (i, ch) in lower.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' || (ch == '-' && i == 0) {
+            num.push(ch);
+        } else {
+            unit = lower[i..].to_string();
+            break;
+        }
+    }
+    if num.is_empty() || num == "-" || num == "." {
+        return None;
+    }
+    let n = num.parse::<f64>().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    Some((n, unit))
+}
+
+fn bounded_length_token(token: &str, allow_negative: bool, max_em: f64, max_px: f64, max_pct: f64) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower == "0" {
+        return true;
+    }
+    let Some((n, unit)) = token_number_unit(&lower) else {
+        return false;
+    };
+    if n < 0.0 && !allow_negative {
+        return false;
+    }
+    let abs = n.abs();
+    match unit.as_str() {
+        "em" | "rem" => abs <= max_em,
+        "px" => abs <= max_px,
+        "%" => max_pct > 0.0 && abs <= max_pct,
+        _ => false,
+    }
+}
+
+fn border_style_keyword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "none" | "hidden" | "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
+    )
+}
+
+fn border_width_token_safe(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "thin" | "medium" | "thick" | "0") {
+        return true;
+    }
+    let Some((n, unit)) = token_number_unit(&lower) else {
+        return false;
+    };
+    if n < 0.0 {
+        return false;
+    }
+    match unit.as_str() {
+        "px" => n <= 16.0,
+        "em" | "rem" => n <= 2.0,
+        "pt" => n <= 12.0,
+        _ => false,
+    }
+}
+
+fn sanitize_border_color_list(value: &str, fixed: bool) -> Option<String> {
+    let tokens = split_css_value_tokens(value)?;
+    if tokens.len() > 4 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for token in tokens {
+        out.push(transform_color(token, "--uly-pub-border", fixed)?);
+    }
+    Some(out.join(" "))
+}
+
+fn sanitize_border_shorthand(value: &str, fixed: bool) -> Option<String> {
+    let tokens = split_css_value_tokens(value)?;
+    if tokens.len() > 5 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let (mut has_style, mut has_width, mut has_color) = (false, false, false);
+    for token in tokens {
+        let lower = token.to_ascii_lowercase();
+        if border_style_keyword(&lower) {
+            if has_style {
+                return None;
+            }
+            has_style = true;
+            out.push(token.to_string());
+        } else if border_width_token_safe(token) {
+            if has_width {
+                return None;
+            }
+            has_width = true;
+            out.push(token.to_string());
+        } else if color_value_safe(token) {
+            if has_color {
+                return None;
+            }
+            has_color = true;
+            out.push(transform_color(token, "--uly-pub-border", fixed)?);
+        } else {
+            return None;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join(" "))
+    }
+}
+
+fn border_style_list_safe(value: &str) -> bool {
+    let Some(tokens) = split_css_value_tokens(value) else {
+        return false;
+    };
+    tokens.len() <= 4 && tokens.iter().all(|token| border_style_keyword(&token.to_ascii_lowercase()))
+}
+
+fn border_width_list_safe(value: &str) -> bool {
+    let Some(tokens) = split_css_value_tokens(value) else {
+        return false;
+    };
+    tokens.len() <= 4 && tokens.iter().all(|token| border_width_token_safe(token))
+}
+
+fn border_radius_safe(value: &str) -> bool {
+    let Some(tokens) = split_css_value_tokens(value) else {
+        return false;
+    };
+    tokens.len() <= 4
+        && tokens
+            .iter()
+            .all(|token| bounded_length_token(token, false, 8.0, 72.0, 50.0))
+}
+
+fn display_value_safe(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "block"
+            | "inline"
+            | "inline-block"
+            | "list-item"
+            | "table"
+            | "inline-table"
+            | "table-row"
+            | "table-row-group"
+            | "table-header-group"
+            | "table-footer-group"
+            | "table-cell"
+            | "table-caption"
+            | "table-column"
+            | "table-column-group"
+    )
+}
+
+fn font_size_value_safe(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "xx-small"
+            | "x-small"
+            | "small"
+            | "medium"
+            | "large"
+            | "x-large"
+            | "xx-large"
+            | "xxx-large"
+            | "smaller"
+            | "larger"
+            | "inherit"
+            | "initial"
+            | "unset"
+    ) {
+        return true;
+    }
+    let Some((n, unit)) = token_number_unit(&lower) else {
+        return false;
+    };
+    if n <= 0.0 {
+        return false;
+    }
+    match unit.as_str() {
+        "em" | "rem" | "ex" | "ch" => n <= 10.0,
+        "px" => n <= 96.0,
+        "pt" => n <= 72.0,
+        "%" => n <= 400.0,
+        _ => false,
+    }
+}
+
+fn size_value_safe(value: &str, max_width: bool) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "auto" | "inherit" | "initial" | "unset") {
+        return true;
+    }
+    if max_width && lower == "none" {
+        return true;
+    }
+    let Some(tokens) = split_css_value_tokens(value) else {
+        return false;
+    };
+    tokens.len() == 1 && bounded_length_token(tokens[0], false, 12.0, 300.0, 100.0)
+}
+
+/// Validate and, for reflow books, wrap publisher colors in reader-owned custom
+/// properties so the theme-dominant color mode can remap them without touching
+/// the sanitized stylesheet again. In default publisher mode the fallback is
+/// the original color.
+fn sanitize_reflow_value(prop: &str, value: &str) -> Option<String> {
+    match prop {
+        "color" | "text-decoration-color" => transform_color(value, "--uly-pub-color", false),
+        "background-color" => transform_color(value, "--uly-pub-bg", false),
+        "background" => {
+            let lower = value.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "none" | "inherit" | "initial" | "unset") {
+                Some(value.trim().to_string())
+            } else {
+                transform_color(value, "--uly-pub-bg", false)
+            }
+        }
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            sanitize_border_shorthand(value, false)
+        }
+        "border-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            sanitize_border_color_list(value, false)
+        }
+        "border-style" | "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            border_style_list_safe(value).then(|| value.trim().to_string())
+        }
+        "border-width" | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+            border_width_list_safe(value).then(|| value.trim().to_string())
+        }
+        "border-radius" | "border-top-left-radius" | "border-top-right-radius"
+        | "border-bottom-left-radius" | "border-bottom-right-radius" => {
+            border_radius_safe(value).then(|| value.trim().to_string())
+        }
+        "display" => display_value_safe(value).then(|| value.trim().to_string()),
+        "font-size" => font_size_value_safe(value).then(|| value.trim().to_string()),
+        "width" | "height" => size_value_safe(value, false).then(|| value.trim().to_string()),
+        "max-width" => size_value_safe(value, true).then(|| value.trim().to_string()),
+        "text-indent" => {
+            (value.len() <= 80
+                && split_css_value_tokens(value)
+                    .map(|t| t.len() == 1 && bounded_length_token(t[0], true, 8.0, 72.0, 20.0))
+                    .unwrap_or(false))
+            .then(|| value.trim().to_string())
+        }
+        "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            spacing_value_safe(prop, value).then(|| value.trim().to_string())
+        }
+        "text-decoration" => text_decoration_value_safe(value).then(|| value.trim().to_string()),
+        _ => Some(value.trim().to_string()),
+    }
+}
+
 fn sanitize_inline_style_with_layout(style: &str, fixed: bool) -> Option<String> {
     let mut out = Vec::new();
-    let max_decls = if fixed { 24 } else { 8 };
+    let max_decls = if fixed { 24 } else { 16 };
     for decl in style.split(';') {
         let Some((prop, raw_value)) = decl.split_once(':') else { continue; };
         let prop = prop.trim().to_ascii_lowercase();
@@ -648,11 +1022,18 @@ fn sanitize_inline_style_with_layout(style: &str, fixed: bool) -> Option<String>
         let allowed = matches!(
             prop.as_str(),
             "font-style" | "font-weight" | "font-variant" | "font-variant-caps" | "font-variant-numeric" | "font-variant-ligatures" | "font-variant-east-asian"
+                | "font-family" | "font-size" | "text-transform"
                 | "text-align" | "text-indent" | "text-decoration" | "text-decoration-line" | "text-decoration-style" | "text-decoration-thickness"
                 | "text-decoration-color" | "text-decoration-skip-ink" | "text-underline-offset" | "text-underline-position"
                 | "vertical-align" | "letter-spacing" | "word-spacing" | "line-height"
                 | "white-space-collapse" | "word-break" | "line-break" | "overflow-wrap" | "hyphens"
                 | "ruby-position" | "ruby-align"
+                | "color" | "background" | "background-color"
+                | "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
+                | "border-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color"
+                | "border-style" | "border-width" | "border-radius"
+                | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius"
+                | "display" | "width" | "height" | "max-width"
                 | "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
                 | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
         );
@@ -661,20 +1042,15 @@ fn sanitize_inline_style_with_layout(style: &str, fixed: bool) -> Option<String>
             let v = lower_val.as_str();
             if !matches!(v, "left" | "right" | "center" | "justify" | "start" | "end") { continue; }
         }
-        if prop == "text-indent" {
-            // allow bounded em/%/px values
-            let ok = parse_dimension_hint(value).is_some() || {
-                let v = lower_val.trim_end_matches("em").trim();
-                v.parse::<f64>().map(|n| n.is_finite() && n.abs() <= 8.0).unwrap_or(false)
-            };
-            if !ok { continue; }
-        }
-        if matches!(prop.as_str(), "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left")
-            && !spacing_value_safe(&prop, value)
-        {
-            continue;
-        }
-        out.push(format!("{prop}: {value}"));
+        let output_value = if fixed {
+            value.to_string()
+        } else {
+            match sanitize_reflow_value(&prop, value) {
+                Some(v) => v,
+                None => continue,
+            }
+        };
+        out.push(format!("{prop}: {output_value}"));
         if out.len() >= max_decls { break; }
     }
     if out.is_empty() { None } else { Some(out.join("; ")) }
@@ -1026,7 +1402,7 @@ fn sanitize_html_with_layout(raw: &str, fixed: bool) -> Result<String, ContentEr
     builder
         .tags(allowed_tags())
         .clean_content_tags(clean_content)
-        .generic_attributes(["id", "class", "lang", "dir", "title", "style", "data-epub-type", "data-role"].into_iter().collect())
+        .generic_attributes(["id", "class", "lang", "dir", "title", "style", "hidden", "data-epub-type", "data-role"].into_iter().collect())
         .tag_attributes(attr_map)
         // Absolute URLs on a/img pass through ammonia only so the post-pass can
         // classify them (external links are made inert; remote images are removed).
@@ -3538,16 +3914,20 @@ fn sanitize_declarations(body: &str, qualified: bool, selector: &str, fixed: boo
             if !fixed_svg_style_value_safe(value) {
                 continue;
             }
+            out.push(format!("{prop}: {value}"));
         } else if fixed && FIXED_LAYOUT_PROPS.contains(&prop.as_str()) {
             if !fixed_layout_value_safe(&prop, value) {
                 continue;
             }
-        } else if matches!(prop.as_str(), "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left")
-            && !spacing_value_safe(&prop, value)
-        {
-            continue;
+            out.push(format!("{prop}: {value}"));
+        } else if !fixed {
+            let Some(transformed) = sanitize_reflow_value(&prop, value) else {
+                continue;
+            };
+            out.push(format!("{prop}: {transformed}"));
+        } else {
+            out.push(format!("{prop}: {value}"));
         }
-        out.push(format!("{prop}: {value}"));
     }
     out.join("; ")
 }
@@ -3585,47 +3965,47 @@ fn text_decoration_value_safe(value: &str) -> bool {
 }
 
 fn spacing_value_safe(prop: &str, value: &str) -> bool {
-    // Allow small bounded margins/paddings used for typography (em/rem/%/px, 0).
-    // Disallow negatives to avoid layout breakage/pagination surprises.
-    if value.is_empty() || value.len() > 80 { return false; }
-    let lower = value.to_ascii_lowercase();
-    if lower.contains("calc(") || lower.contains("var(") || lower.contains("env(") || lower.contains("url(") || lower.contains("expression") {
+    // Allow bounded margins/paddings used for typography. Small negative
+    // margins are legitimate book layout (decorative labels, hanging marks);
+    // padding stays non-negative.
+    if value.is_empty() || value.len() > 80 {
         return false;
     }
-    let parts: Vec<&str> = value.split_whitespace().collect();
-    if parts.is_empty() || parts.len() > 4 { return false; }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("calc(")
+        || lower.contains("var(")
+        || lower.contains("env(")
+        || lower.contains("url(")
+        || lower.contains("expression")
+    {
+        return false;
+    }
+    let Some(parts) = split_css_value_tokens(value) else {
+        return false;
+    };
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
     let is_padding = prop.starts_with("padding");
     for p in parts {
         let pl = p.trim().to_ascii_lowercase();
-        if pl == "0" { continue; }
-        if !is_padding && pl == "auto" { continue; }
-        let mut num = String::new();
-        let mut unit = String::new();
-        for (i, ch) in pl.chars().enumerate() {
-            if ch.is_ascii_digit() || ch == '.' || (ch == '-' && i == 0) {
-                num.push(ch);
-            } else {
-                unit = pl[i..].to_string();
-                break;
-            }
+        if pl == "0" {
+            continue;
         }
-        if num.is_empty() || num == "-" || num == "." { return false; }
-        let Ok(n) = num.parse::<f64>() else { return false; };
-        if !n.is_finite() { return false; }
-        if n < 0.0 { return false; } // no negative margins/paddings for safety
-        match unit.as_str() {
-            "em" | "rem" => { if n > 6.0 { return false; } }
-            "%" => { if n > 20.0 { return false; } }
-            "px" => { if n > 72.0 { return false; } }
-            _ => return false,
+        if !is_padding && pl == "auto" {
+            continue;
+        }
+        if !bounded_length_token(p, !is_padding, 8.0, 72.0, 20.0) {
+            return false;
         }
     }
     true
 }
 
 fn is_typographic_text_selector(selector: &str) -> bool {
-    // Allow common EPUB type selectors for paragraph-level typography (e.g. "p", "body p")
-    // while avoiding wildcard/:root selectors that can have surprising global effects.
+    // Allow bare common document elements (and the rewritten body/html
+    // selector `.ul-flow`) for book typography. Wildcard/:root selectors stay
+    // excluded so publisher CSS cannot escape the content wrapper.
     let lower = selector.to_ascii_lowercase();
     if lower.contains(":root") || lower.contains('*') {
         return false;
@@ -3634,7 +4014,55 @@ fn is_typographic_text_selector(selector: &str) -> bool {
         .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '>' | '+' | '~'))
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
-        .any(|part| matches!(part, "p" | "li" | "blockquote" | "dd" | "dt" | "figcaption" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "section" | "article" | "div"))
+        .any(|part| {
+            matches!(
+                part,
+                ".ul-flow"
+                    | "p"
+                    | "li"
+                    | "ul"
+                    | "ol"
+                    | "dl"
+                    | "dd"
+                    | "dt"
+                    | "blockquote"
+                    | "pre"
+                    | "code"
+                    | "kbd"
+                    | "samp"
+                    | "figcaption"
+                    | "figure"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "section"
+                    | "article"
+                    | "aside"
+                    | "header"
+                    | "footer"
+                    | "main"
+                    | "nav"
+                    | "div"
+                    | "span"
+                    | "a"
+                    | "em"
+                    | "strong"
+                    | "small"
+                    | "sup"
+                    | "sub"
+                    | "table"
+                    | "thead"
+                    | "tbody"
+                    | "tfoot"
+                    | "tr"
+                    | "th"
+                    | "td"
+                    | "caption"
+            )
+        })
 }
 
 fn property_allowed(prop: &str, qualified: bool, selector: &str, fixed: bool) -> bool {
@@ -3642,25 +4070,55 @@ fn property_allowed(prop: &str, qualified: bool, selector: &str, fixed: bool) ->
         return true;
     }
     let typography_selector = is_typographic_text_selector(selector);
-    let spacing_allowed = qualified; // keep margins/padding qualified-only (container safety)
     let qualified_only = matches!(
         prop,
-        "font-family" | "font-size" | "line-height" | "letter-spacing" | "word-spacing" | "text-align" | "text-transform" | "text-indent"
-            | "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
-            | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+        "font-family"
+            | "font-size"
+            | "line-height"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-align"
+            | "text-transform"
+            | "text-indent"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
     );
-    if qualified_only && !fixed {
-        if matches!(prop, "text-indent" | "text-align" | "line-height") {
-            if !(qualified || typography_selector) { return false; }
-        } else if matches!(prop, "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left") {
-            if !spacing_allowed { return false; }
-        } else if !qualified {
-            return false;
-        }
+    if qualified_only && !fixed && !(qualified || typography_selector) {
+        return false;
     }
     matches!(
         prop,
-        "font-family"
+        "color"
+            | "background"
+            | "background-color"
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-left-radius"
+            | "border-bottom-right-radius"
+            | "display"
+            | "width"
+            | "height"
+            | "max-width"
+            | "font-family"
             | "font-size"
             | "line-height"
             | "letter-spacing"
@@ -3760,6 +4218,32 @@ mod tests {
         fn resource_ref(&self, _id: ResourceId) -> Option<ResourceRef> { None }
         fn read_resource_prefix(&mut self, _res: &ResourceRef, _cap: usize, _complete: bool) -> Result<Vec<u8>, FormatError> { Err(FormatError::NotFound) }
         fn read_resource(&mut self, _res: &ResourceRef, _limits: &Limits) -> Result<Vec<u8>, FormatError> { Err(FormatError::NotFound) }
+    }
+
+    #[test]
+    fn recognizes_legacy_math_image_alts() {
+        for alt in [
+            r"f(x)=\frac{(x-3)(x-1)^2}{x^3(x+2)}.",
+            r"2^x=7",
+            r"P'_2(a)=f'(a)",
+            r"\mathbb{R}",
+            r"y''-y'-20y=0.",
+            "{%}",
+            "{}",
+        ] {
+            assert!(is_math_image_alt(alt), "should be detected as math alt: {alt:?}");
+        }
+        for alt in [
+            "",
+            "cover",
+            "Figure 1",
+            "A photograph of a tree",
+            "图像说明文字",
+            "a-b",
+            "{%} formula",
+        ] {
+            assert!(!is_math_image_alt(alt), "ordinary alt should not be math: {alt:?}");
+        }
     }
 
     #[test]
@@ -3946,8 +4430,10 @@ mod tests {
             "tok",
         ).expect("normalize reflow");
         assert!(!out2.document.css.contains("position"), "{}", out2.document.css);
-        assert!(!out2.document.css.contains("color"), "{}", out2.document.css);
+        assert!(out2.document.css.contains("color: var(--uly-pub-color, #123456)"), "{}", out2.document.css);
+        assert!(out2.document.css.contains("background: var(--uly-pub-bg, #fff)"), "{}", out2.document.css);
         assert!(!out2.document.html.contains("position:absolute") && !out2.document.html.contains("position: absolute"), "{}", out2.document.html);
+        assert!(out2.document.html.contains("color: var(--uly-pub-color, red)"), "{}", out2.document.html);
     }
 
     #[test]
@@ -3983,7 +4469,7 @@ mod tests {
         assert!(out.document.html.contains("text-indent: 2em") || out.document.html.contains("text-indent:2em"), "{}", out.document.html);
         assert!(out.document.html.contains("margin: 0 0 1em 0") || out.document.html.contains("margin:0 0 1em 0"), "{}", out.document.html);
         assert!(out.document.html.contains("text-align: center") || out.document.html.contains("text-align:center"), "{}", out.document.html);
-        assert!(!out.document.html.contains("color:red"), "{}", out.document.html);
+        assert!(out.document.html.contains("color: var(--uly-pub-color, red)"), "{}", out.document.html);
         assert!(!out.document.html.contains("position:absolute"), "{}", out.document.html);
     }
 
@@ -4000,8 +4486,9 @@ mod tests {
         let cleaned = sanitize_css_with_resources(css, &mut src, &ResourceBase("OEBPS/text/ch1.xhtml".into()), "tok", &mut fonts, &mut seen);
         assert!(cleaned.contains("p.body") && cleaned.contains("margin: 0 0 1em 0"), "{cleaned}");
         assert!(cleaned.contains("padding-left: 1.5em"), "{cleaned}");
-        assert!(!cleaned.contains("p.bad"), "unsafe spacing rule should be dropped: {cleaned}");
-        assert!(!cleaned.contains("p { margin"), "unqualified spacing should be dropped: {cleaned}");
+        assert!(cleaned.contains("p.bad") && cleaned.contains("margin: -2em 0 0 0"), "negative margin kept: {cleaned}");
+        assert!(!cleaned.contains("999px"), "oversized spacing dropped: {cleaned}");
+        assert!(cleaned.contains("p { margin: 2em }") || cleaned.contains("p { margin: 2em;"), "bare typographic spacing kept: {cleaned}");
     }
 
     #[test]
@@ -4023,7 +4510,7 @@ mod tests {
         assert!(!cleaned.contains("font-family: \"Bad\""), "bad font-face should be dropped: {cleaned}");
         assert!(cleaned.contains("p.body") && cleaned.contains("text-indent: 2em"), "qualified text-indent kept: {cleaned}");
         assert!(cleaned.contains("p { text-indent: 2em }") || cleaned.contains("p { text-indent: 2em;"), "paragraph text-indent kept for typography fidelity: {cleaned}");
-        assert!(!cleaned.contains("color:"), "color dropped: {cleaned}");
+        assert!(cleaned.contains("color: var(--uly-pub-color, red)"), "color preserved via policy variable: {cleaned}");
         assert_eq!(fonts, vec![ResourceId(7)]);
     }
 

@@ -159,7 +159,7 @@ fn write_epub3_archive<W: Write + Seek>(
         chapters.push((output_path, title));
     }
 
-    let nav = build_nav(&info, &chapters, &sections_map, &target_ids, source.reading_start);
+    let nav = build_nav(&info, &chapters, &sections_map, &target_ids, source.body_start);
     let opf = build_opf(
         &info,
         &extras,
@@ -171,7 +171,7 @@ fn write_epub3_archive<W: Write + Seek>(
     write_output_entry(&mut writer, "EPUB/package.opf", opf.as_bytes(), CompressionMethod::Deflated, &mut written, limits)?;
     write_output_entry(&mut writer, "EPUB/nav.xhtml", nav.as_bytes(), CompressionMethod::Deflated, &mut written, limits)?;
     if options.include_ncx {
-        let ncx = build_ncx(&info, &chapters, source.reading_start);
+        let ncx = build_ncx(&info, &chapters, source.body_start);
         write_output_entry(&mut writer, "EPUB/toc.ncx", ncx.as_bytes(), CompressionMethod::Deflated, &mut written, limits)?;
     }
 
@@ -1571,6 +1571,7 @@ fn clean_chapter(
             }
         }
     }
+    let body_html = uly_core::mathml::normalize_mathml_tables(&body_html);
 
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
@@ -1707,6 +1708,38 @@ fn valid_dir(raw: &str) -> Option<String> {
     }
 }
 
+/// True when an image is the only meaningful content of its block container
+/// (e.g. `<p><img .../></p>`), so a converted formula should be `display="block"`.
+fn is_standalone_math_image(node: roxmltree::Node<'_, '_>) -> bool {
+    let Some(parent) = node.parent() else { return false; };
+    if !parent.is_element() {
+        return false;
+    }
+    let tag = parent.tag_name().name().to_ascii_lowercase();
+    if !matches!(tag.as_str(), "p" | "div" | "td" | "th" | "li" | "blockquote" | "span") {
+        return false;
+    }
+    let mut other_elements = 0usize;
+    for child in parent.children() {
+        if child.is_element() {
+            if child.id() == node.id() {
+                continue;
+            }
+            let sibling = child.tag_name().name().to_ascii_lowercase();
+            if matches!(sibling.as_str(), "br" | "wbr") {
+                continue;
+            }
+            other_elements += 1;
+            if other_elements > 0 {
+                return false;
+            }
+        } else if child.is_text() && child.text().is_some_and(|t| !t.trim().is_empty()) {
+            return false;
+        }
+    }
+    true
+}
+
 impl<'a> ChapterCtx<'a> {
     fn serialize_children(&mut self, node: roxmltree::Node<'_, '_>, buf: &mut String, depth: usize) -> Result<(), FormatError> {
         if depth > 256 {
@@ -1732,6 +1765,9 @@ impl<'a> ChapterCtx<'a> {
             return Ok(());
         }
         let tag = node.tag_name().name().to_ascii_lowercase();
+        if tag == "svg" {
+            return self.serialize_pure_svg_image(node, buf);
+        }
         if is_dropped_element(&tag) {
             if !self.options.strip_embedded_media && is_unwrappable_embedded(&tag) {
                 // Minimal-repair mode: keep the element's fallback children
@@ -1959,9 +1995,8 @@ impl<'a> ChapterCtx<'a> {
                     buf.push_str(&format!(" alt=\"{}\"", escape_attr(&v)));
                 }
                 "width" | "height" if tag == "img" => {
-                    let v = value.trim();
-                    if !v.is_empty() && v.len() <= 5 && v.chars().all(|c| c.is_ascii_digit()) {
-                        buf.push_str(&format!(" {}=\"{}\"", local_lower, escape_attr(v)));
+                    if let Some(v) = valid_img_dimension_attr(value) {
+                        buf.push_str(&format!(" {}=\"{}\"", local_lower, escape_attr(&v)));
                     }
                 }
                 "start" | "value" | "span" | "colspan" | "rowspan" if tag_matches_numeric_attr(tag, &local_lower) => {
@@ -2021,8 +2056,68 @@ impl<'a> ChapterCtx<'a> {
         }
     }
 
+    /// Older fixed-layout covers commonly wrap one raster image in an
+    /// `<svg><image .../></svg>` shell. The reader already converts those to
+    /// plain `<img>` placeholders, so preserve that intent when saving instead
+    /// of dropping the whole SVG subtree (which left cover pages blank).
+    fn serialize_pure_svg_image(
+        &mut self,
+        node: roxmltree::Node<'_, '_>,
+        buf: &mut String,
+    ) -> Result<(), FormatError> {
+        let mut images = Vec::new();
+        for child in node.descendants().skip(1) {
+            if child.is_element() {
+                if child.tag_name().name().eq_ignore_ascii_case("image") {
+                    images.push(child);
+                } else {
+                    return Ok(());
+                }
+            } else if child.is_comment() {
+                continue;
+            } else if child.is_text() && child.text().is_some_and(|t| !t.trim().is_empty()) {
+                return Ok(());
+            }
+        }
+        if images.is_empty() {
+            return Ok(());
+        }
+        for image in images {
+            let Some(href) = attr_ci(image, "href") else { continue; };
+            let Some(output_path) = self.resolve_local_resource(&href, ResourceKind::Image)? else {
+                continue;
+            };
+            buf.push_str("<img src=\"");
+            buf.push_str(&escape_attr(&format!("../{output_path}")));
+            buf.push('"');
+            if attr_ci(image, "alt").is_none() && self.options.fill_missing_alt {
+                buf.push_str(" alt=\"\"");
+            }
+            self.write_general_attrs(image, "img", buf);
+            buf.push_str("/>");
+        }
+        Ok(())
+    }
+
     fn serialize_img(&mut self, node: roxmltree::Node<'_, '_>, buf: &mut String, _depth: usize) -> Result<(), FormatError> {
         let Some(src) = attr_ci(node, "src") else { return Ok(()); };
+        if self.options.convert_legacy_math {
+            if let Some(alt) = attr_ci(node, "alt") {
+                if crate::math_convert::is_legacy_math_raster_src(&src) {
+                    let display = if is_standalone_math_image(node) {
+                        latex2mathml::DisplayStyle::Block
+                    } else {
+                        latex2mathml::DisplayStyle::Inline
+                    };
+                    if let Some(mathml) = crate::math_convert::latex_alt_to_mathml(&alt, display) {
+                        // Replacing the `<img>` also avoids registering the
+                        // legacy bitmap in the output archive.
+                        buf.push_str(&mathml);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let Some(output_path) = self.resolve_local_resource(&src, ResourceKind::Image)? else {
             return Ok(());
         };
@@ -2137,10 +2232,46 @@ impl<'a> ChapterCtx<'a> {
         let Ok(decoded) = percent_decode_str(path_raw).decode_utf8() else {
             return Ok(None);
         };
-        let Some(resolved) = resolve_relative(self.section_path, &decoded) else {
+        if resolve_relative(self.section_path, &decoded).is_none() {
+            return Ok(None);
+        }
+        let Some((resolved, _)) = self.source.resolve_manifest_reference(self.section_path, &decoded) else {
             return Ok(None);
         };
         register_binary_resource(self.source, self.limits, self.out, &resolved, kind)
+    }
+}
+
+/// Validate an image width/height attribute while preserving publisher intent.
+/// Percentages (for example `width="4%"` on inline guide glyphs) and CSS pixel
+/// lengths are meaningful hints for the reader; unsafe or nonsensical values
+/// are dropped.
+fn valid_img_dimension_attr(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let n: f64 = pct.trim().parse().ok()?;
+        if n.is_finite() && n > 0.0 && n <= 100.0 {
+            return Some(format!("{}%", format_dimension_number(n)));
+        }
+        return None;
+    }
+    let number = s.strip_suffix("px").unwrap_or(&s).trim();
+    let n: f64 = number.parse().ok()?;
+    if n.is_finite() && n >= 1.0 && n <= 10_000.0 {
+        return Some(format_dimension_number(n));
+    }
+    None
+}
+
+fn format_dimension_number(n: f64) -> String {
+    if (n - n.round()).abs() < 1e-6 {
+        format!("{}", n.round() as i64)
+    } else {
+        let s = format!("{n:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
@@ -3929,7 +4060,10 @@ fn resolve_css_target(
     let Ok(decoded) = percent_decode_str(path_raw).decode_utf8() else {
         return Ok(None);
     };
-    let Some(resolved) = resolve_relative(base, &decoded) else {
+    if resolve_relative(base, &decoded).is_none() {
+        return Ok(None);
+    }
+    let Some((resolved, _)) = source.resolve_manifest_reference(base, &decoded) else {
         return Ok(None);
     };
     register_binary_resource(source, limits, out, &resolved, kind)

@@ -26,6 +26,7 @@ UlyReader 本身的源代码采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-A
 | `cssparser` | 0.38.0 | MPL-2.0 | <https://github.com/servo/rust-cssparser> |
 | `encoding_rs` | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | <https://github.com/hsivonen/encoding_rs> |
 | `image` | 0.25.10 | MIT OR Apache-2.0 | <https://github.com/image-rs/image> |
+| `latex2mathml` | 0.2.3 | MIT | <https://github.com/osanshouo/latex2mathml> |
 | `lol_html` | 3.0.3 | BSD-3-Clause | <https://github.com/cloudflare/lol-html> |
 | `muda` | 0.22.2 | Apache-2.0 OR MIT | <https://github.com/tauri-apps/muda> |
 | `objc2` | 0.6.5 | MIT | <https://github.com/madsmtm/objc2> |

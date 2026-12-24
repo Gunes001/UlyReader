@@ -1052,6 +1052,18 @@ fn check_epub_audit(audit: &EpubAudit, checks: &mut Vec<CheckItem>) {
         ));
     }
     check_epub_package(audit, checks);
+    if audit.legacy_raster_math_images > 0 {
+        checks.push(item_with_hint(
+            "epub_legacy_math",
+            GRADE_NOTICE,
+            "发现旧版位图数学公式",
+            format!(
+                "检测到 {} 处用位图（GIF/PNG 等）嵌入、alt 含 LaTeX 的数学公式；在高分辨率屏幕上位图公式无法随正文字号缩放，视觉大小容易与正文不协调。",
+                audit.legacy_raster_math_images
+            ),
+            "可使用“另存为 EPUB3”并勾选“将旧版位图公式转为 MathML”（标准/严格清洗默认开启）清洗为 MathML 数学标记，让公式字号与正文排版一致；无法安全解析的公式会保留原图片。原文件不会被修改。",
+        ));
+    }
 }
 
 /// Bounded OCF/OPF structure check modeled on EPUBCheck message families

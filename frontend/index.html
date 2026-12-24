@@ -1014,6 +1014,7 @@
           <label><input id="save-opt-embedded" type="checkbox" checked> 移除嵌入媒体/交互元素（iframe、表单、音视频等）</label>
           <label><input id="save-opt-css" type="checkbox" checked> 严格清理 CSS（移除 @keyframes、厂商前缀、local() 等）</label>
           <label><input id="save-opt-alt" type="checkbox" checked> 为缺少 alt 的图片补 alt=""</label>
+          <label><input id="save-opt-math" type="checkbox" checked> 将旧版位图公式（alt 含 LaTeX）转为 MathML</label>
           <label><input id="save-opt-remote-links" type="checkbox"> 移除外部 http(s)/mailto 超链接（保留链接文字）</label>
           <label><input id="save-opt-ncx" type="checkbox"> 附带旧版 NCX 目录（兼容旧阅读器）</label>
         </div>
@@ -1127,6 +1128,13 @@
         <div class="setting-row">
           <span class="label">背景颜色</span>
           <div id="set-bg" class="swatches" role="group" aria-label="背景颜色"></div>
+        </div>
+        <div class="setting-row">
+          <label for="set-color-mode">配色策略</label>
+          <select id="set-color-mode">
+            <option value="publisher">遵循出版方配色</option>
+            <option value="theme">主题主导映射</option>
+          </select>
         </div>
       </div>
       <footer>

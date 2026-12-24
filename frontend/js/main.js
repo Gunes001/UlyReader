@@ -31,6 +31,7 @@ const DEFAULT_SETTINGS = {
   paragraph_gap_em: 0.6,
   letter_spacing_em: 0.03,
   background: 'warm',
+  color_mode: 'publisher',
   paragraph_indent_em: null,
   text_align: null,
   typography_overrides: { ...DEFAULT_OVERRIDES },
@@ -83,6 +84,7 @@ const saveOptLegacy = document.getElementById('save-opt-legacy');
 const saveOptEmbedded = document.getElementById('save-opt-embedded');
 const saveOptCss = document.getElementById('save-opt-css');
 const saveOptAlt = document.getElementById('save-opt-alt');
+const saveOptMath = document.getElementById('save-opt-math');
 const saveOptRemoteLinks = document.getElementById('save-opt-remote-links');
 const saveOptNcx = document.getElementById('save-opt-ncx');
 const printBtn = document.getElementById('print-btn');
@@ -110,6 +112,7 @@ const sizeInput = document.getElementById('set-size');
 const lineInput = document.getElementById('set-line');
 const gapInput = document.getElementById('set-gap');
 const trackInput = document.getElementById('set-track');
+const colorModeSelect = document.getElementById('set-color-mode');
 const outSize = document.getElementById('out-size');
 const outLine = document.getElementById('out-line');
 const outGap = document.getElementById('out-gap');
@@ -132,6 +135,12 @@ const state = {
   fixedPageLayout: null,
   pages: 1,
   page: 0,
+  // Per-column occupancy for the current section: true means the page has
+  // visible content. Blank pages (empty sections, stray column breaks,
+  // pagination overshoot) are skipped during navigation and initial landing.
+  pageOccupancy: [],
+  loadDirection: 0,
+  blankSkipVisited: null,
   pageWidth: 0,
   pageHeight: 0,
   contentWidth: 0,
@@ -356,6 +365,18 @@ function notify(text) {
   state.indicatorTimer = window.setTimeout(() => indicator.classList.remove('is-visible'), INDICATOR_MS);
 }
 
+function pageCounter() {
+  const occ = state.pageOccupancy || [];
+  let total = 0;
+  for (const hasContent of occ) if (hasContent) total += 1;
+  if (total === 0) return { current: state.page + 1, total: Math.max(1, state.pages) };
+  let current = 0;
+  for (let i = 0; i <= state.page && i < occ.length; i++) {
+    if (occ[i]) current += 1;
+  }
+  return { current: Math.max(1, current), total };
+}
+
 function updateIndicator() {
   if (!state.currentSectionReady) return;
   if (state.isPdf) {
@@ -363,7 +384,8 @@ function updateIndicator() {
     const current = state.section == null ? state.page + 1 : state.section + 1;
     state.lastIndicatorText = `${Math.min(total, current)} / ${total}`;
   } else {
-    state.lastIndicatorText = `${state.page + 1} / ${state.pages}`;
+    const counter = pageCounter();
+    state.lastIndicatorText = `${counter.current} / ${counter.total}`;
   }
   notify(state.lastIndicatorText);
 }
@@ -683,15 +705,15 @@ function onTocApplyFailed(msg) {
 const SAVE_PRESETS = {
   minimal: {
     inline: false, legacy: false, embedded: false, css: false,
-    alt: false, remoteLinks: false, ncx: true,
+    alt: false, math: false, remoteLinks: false, ncx: true,
   },
   standard: {
     inline: true, legacy: true, embedded: true, css: true,
-    alt: true, remoteLinks: false, ncx: false,
+    alt: true, math: true, remoteLinks: false, ncx: false,
   },
   strict: {
     inline: true, legacy: true, embedded: true, css: true,
-    alt: true, remoteLinks: true, ncx: false,
+    alt: true, math: true, remoteLinks: true, ncx: false,
   },
 };
 
@@ -705,6 +727,7 @@ function setSaveOptionControls(options) {
   if (saveOptEmbedded) saveOptEmbedded.checked = !!options.embedded;
   if (saveOptCss) saveOptCss.checked = !!options.css;
   if (saveOptAlt) saveOptAlt.checked = !!options.alt;
+  if (saveOptMath) saveOptMath.checked = !!options.math;
   if (saveOptRemoteLinks) saveOptRemoteLinks.checked = !!options.remoteLinks;
   if (saveOptNcx) saveOptNcx.checked = !!options.ncx;
 }
@@ -738,6 +761,7 @@ function readSaveOptions() {
     strip_embedded_media: !!(saveOptEmbedded && saveOptEmbedded.checked),
     sanitize_css: !!(saveOptCss && saveOptCss.checked),
     fill_missing_alt: !!(saveOptAlt && saveOptAlt.checked),
+    convert_legacy_math: !!(saveOptMath && saveOptMath.checked),
     strip_remote_links: !!(saveOptRemoteLinks && saveOptRemoteLinks.checked),
     include_ncx: !!(saveOptNcx && saveOptNcx.checked),
   };
@@ -837,7 +861,7 @@ function showCheckReport(report) {
   for (const check of checks) {
     if (!check) continue;
     const id = String(check.id || '');
-    if (id === 'epub3_compliance' || id === 'epub_cleanup' || id === 'epub_package') groups[0].items.push(check);
+    if (id === 'epub3_compliance' || id === 'epub_cleanup' || id === 'epub_package' || id === 'epub_legacy_math') groups[0].items.push(check);
     else if (id === 'epub_sections' || id === 'epub_text') groups[1].items.push(check);
     else if (id === 'epub_images') groups[2].items.push(check);
     else groups[3].items.push(check);
@@ -1272,6 +1296,20 @@ function applyTypographyOverrideClasses() {
   flow.classList.toggle('ul-user-indent', Boolean(o.paragraph_indent));
   flow.classList.toggle('ul-user-align', Boolean(o.text_align));
   flow.classList.toggle('ul-user-letter-spacing', Boolean(o.letter_spacing));
+  applyColorMode();
+}
+
+const PUBLISHER_LAYER_ORDER = '@layer reader.print, reader.base, publisher, reader.user, reader.ui;\n';
+
+function publisherStylesheet(css) {
+  return `${PUBLISHER_LAYER_ORDER}${css || ''}`;
+}
+
+function applyColorMode() {
+  const flow = state.flowEl;
+  if (!flow) return;
+  const mode = (state.settings && state.settings.color_mode) || 'publisher';
+  flow.classList.toggle('ul-theme-colors', mode === 'theme');
 }
 
 /* Apply the Rust-resolved TypographyPlan. Precedence is expressed entirely by
@@ -1472,6 +1510,7 @@ function syncSettingsControls() {
   const gap = (o.paragraph_gap || !plan) ? s.paragraph_gap_em : plan.paragraph_gap_em;
   const track = (o.letter_spacing || !plan) ? s.letter_spacing_em : plan.letter_spacing_em;
   if (fontSelect) fontSelect.value = s.font;
+  if (colorModeSelect) colorModeSelect.value = s.color_mode || 'publisher';
   if (sizeInput) sizeInput.value = String(s.font_size_px);
   if (lineInput) lineInput.value = String(line);
   if (gapInput) gapInput.value = String(gap);
@@ -1497,6 +1536,7 @@ function onSettingsSnapshot(msg) {
   renderSwatches();
   if (msg.theme) applyThemeStyle(msg.theme);
   if (msg.typography_plan) applyTypographyPlan(msg.typography_plan);
+  applyColorMode();
   syncSettingsControls();
 }
 
@@ -1525,6 +1565,7 @@ function queueSettings(patch) {
   const next = mergeSettings({ ...prev, ...p, typography_overrides: nextOverrides });
   const affects = settingsAffectLayout(prev, next);
   state.settings = next;
+  applyColorMode();
   syncSettingsControls();
   if (affects && !state.layoutChangePending) {
     state.pendingLayoutAnchor = state.currentSectionReady
@@ -1554,6 +1595,7 @@ async function onThemeChanged(msg) {
   }
   applyThemeStyle(msg.theme);
   applyTypographyPlan(msg.typography_plan || state.typographyPlan);
+  applyColorMode();
   syncSettingsControls();
   const textChanged = shouldRelayout(prevTheme, msg.theme) || typographyPlanChanged(prevPlan, state.typographyPlan);
   if (textChanged || wasLayoutPending) {
@@ -1900,7 +1942,10 @@ function applyMetrics(m) {
   pageEl.style.top = `${m.padY}px`;
   pageEl.style.width = `${m.contentW}px`;
   pageEl.style.height = `${m.contentH}px`;
-  flowEl.style.width = `${m.contentW}px`;
+  // Keep the reflowable flow's width auto so publisher body/html margins and
+  // padding (rewritten to .ul-flow) shrink the box inside the clipped page
+  // viewport instead of pushing the right edge out of view.
+  flowEl.style.width = 'auto';
   flowEl.style.height = `${m.contentH}px`;
   const fixed = state.fixedPageLayout;
   if (fixed && fixed.width > 0 && fixed.height > 0) {
@@ -1932,7 +1977,53 @@ function applyMetrics(m) {
    are kept separate. CSS owns the visual box; the worker produces a bitmap at
    that box's device-pixel width. Unhinted illustrations fill the column up to
    a bounded upscale factor (2x the source's native size) rather than being
-   capped to a tiny box on Retina screens. Vectors (SVG) are unrestricted. */
+   capped to a tiny box on Retina screens. Vectors (SVG) are unrestricted.
+   Legacy raster formulas are the exception: they stay at one source pixel per
+   device pixel instead of being enlarged into a soft derivative. */
+const INLINE_IMAGE_ANCESTOR_TAGS = new Set([
+  'A', 'ABBR', 'B', 'BDI', 'BDO', 'BIG', 'CITE', 'CODE', 'DATA', 'DEL', 'DFN',
+  'EM', 'FONT', 'I', 'INS', 'KBD', 'LABEL', 'MARK', 'Q', 'RB', 'RP', 'RT',
+  'RTC', 'RUBY', 'S', 'SAMP', 'SMALL', 'SPAN', 'STRIKE', 'STRONG', 'SUB',
+  'SUP', 'TIME', 'TT', 'U', 'VAR', 'WBR',
+]);
+
+function imageIsInlineInProse(img) {
+  if (!img) return false;
+  if (img.hasAttribute('data-uly-note-ref')) return true;
+  const flow = state.flowEl;
+  if (!flow) return false;
+  if (img.closest('figure')) return false;
+  let block = img.parentElement;
+  while (block && block !== flow && INLINE_IMAGE_ANCESTOR_TAGS.has(block.tagName)) {
+    block = block.parentElement;
+  }
+  if (!block || block === flow || block.tagName === 'FIGURE') return false;
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (isMeaningfulText(node.data)) return true;
+  }
+  for (const media of block.querySelectorAll('img, svg, video, canvas, object, embed, iframe')) {
+    if (media !== img) return true;
+  }
+  return false;
+}
+
+/* Inline prose images (legacy formula GIFs, inline symbols, spacer pixels)
+   must not become centered block illustrations. A standalone image in a
+   paragraph/div/figure with no sibling text or media stays block-level. */
+function markInlineImages() {
+  const flow = state.flowEl;
+  if (!flow) return;
+  for (const img of flow.querySelectorAll('img[data-uly-res]')) {
+    if (imageIsInlineInProse(img)) {
+      img.setAttribute('data-uly-inline', '1');
+    } else {
+      img.removeAttribute('data-uly-inline');
+    }
+  }
+}
+
 function parseImageHintPx(raw, basis) {
   if (raw == null) return null;
   const s = String(raw).trim();
@@ -1955,7 +2046,26 @@ function applyImageLayout() {
   const fixedLayout = Boolean(state.fixedPageLayout);
   const imgs = state.imageEls.length ? state.imageEls : flow.querySelectorAll('img[data-uly-res]');
   if (!imgs.length && !flow.querySelector('image[data-uly-res]')) return;
+  const lineHeightCache = new WeakMap();
+  const lineHeightOf = (el) => {
+    if (!el) return em * 1.7;
+    if (lineHeightCache.has(el)) return lineHeightCache.get(el);
+    let lh = em * 1.7;
+    try {
+      const cs = getComputedStyle(el);
+      const parsed = parseFloat(cs.lineHeight);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        lh = parsed;
+      } else {
+        const fs = parseFloat(cs.fontSize);
+        if (Number.isFinite(fs) && fs > 0) lh = fs * 1.7;
+      }
+    } catch (_) {}
+    lineHeightCache.set(el, lh);
+    return lh;
+  };
   for (const img of imgs) {
+    img.removeAttribute('data-uly-inline-icon');
     const nw = Number(img.getAttribute('data-uly-nw')) || 600;
     const nh = Number(img.getAttribute('data-uly-nh')) || 400;
     const ratio = nw / nh;
@@ -1994,9 +2104,17 @@ function applyImageLayout() {
     }
     const isVisuallyFixed = Boolean(img.closest('.uly-pdf-page'));
     const mediaKind = img.getAttribute('data-uly-media') || '';
+    const mathImage = img.getAttribute('data-uly-math') === '1';
     // Bounded upscale: photos may grow to 2x their native CSS size on this
     // display; line art / transparent ink (when already classified) to 3x.
-    const upscaleCap = (mediaKind === 'lineart' || mediaKind === 'transparent') ? 3.0 : 2.0;
+    // Legacy raster formulas (GIF/PNG math glyphs from TeX4ht/Calibre) are
+    // rendered at their natural source CSS size (1 image px = 1 CSS px) so
+    // their scale matches surrounding text/symbols. We request the source
+    // bitmap at native resolution (no worker upscale) and let CSS
+    // image-rendering keep edges crisp on HiDPI screens.
+    const upscaleCap = mathImage
+      ? 1.0
+      : (mediaKind === 'lineart' || mediaKind === 'transparent') ? 3.0 : 2.0;
     const snapCss = (value) => Math.round(value * dpr) / dpr;
     let targetW;
     let targetH;
@@ -2006,10 +2124,54 @@ function applyImageLayout() {
       targetH = Math.max(1, pageH);
     } else {
       const maxH = Math.max(48, pageH - reserve);
-      const fitW = Math.max(1, Math.min(colW, maxH * ratio));
-
       const aw = parseImageHintPx(img.getAttribute('data-uly-aw'), colW);
       const ah = parseImageHintPx(img.getAttribute('data-uly-ah'), pageH);
+      const inlineProse = !mathImage && img.getAttribute('data-uly-inline') === '1';
+      // Guide/lead glyphs embedded in prose are part of the text line, not
+      // illustrations. Publisher hints (typically 4%) or small natural icons
+      // should track the surrounding line height rather than fill the column.
+      if (inlineProse) {
+        const lineH = lineHeightOf(img.parentElement || flow);
+        const smallHint = (aw != null && (aw <= lineH * 1.75 || aw <= colW * 0.15))
+          || (ah != null && ah <= lineH * 1.75);
+        const smallNatural = aw == null && ah == null
+          && Math.max(nw, nh) <= Math.max(192, em * 12);
+        if (smallHint || smallNatural) {
+          targetH = Math.max(1, lineH);
+          targetW = Math.max(1, targetH * ratio);
+          if (targetW > colW) {
+            targetW = colW;
+            targetH = Math.max(1, targetW / ratio);
+          }
+          if (!vector) {
+            const capW = (nw * upscaleCap) / dpr;
+            if (targetW > capW) {
+              targetW = capW;
+              targetH = Math.max(1, targetW / ratio);
+            }
+          }
+          targetW = Math.max(1, snapCss(targetW));
+          targetH = Math.max(1, snapCss(targetH));
+          img.setAttribute('data-uly-inline-icon', '1');
+          img.style.setProperty('--uly-w', `${targetW}px`);
+          img.style.setProperty('--uly-h', `${targetH}px`);
+          img.dataset.ulyDisplayW = String(Math.round(targetW));
+          img.dataset.ulyDisplayH = String(Math.round(targetH));
+          img.dataset.ulyDisplayPx = vector ? '0' : String(Math.max(1, Math.round(targetW * dpr)));
+          continue;
+        }
+      }
+      // Keep illustrations well below half a page even when a wide publisher
+      // hint and/or a large source bitmap would otherwise fill the column.
+      // The opening section's lone image is usually the cover and may use the
+      // full page budget; math images keep their formula-specific budget.
+      const loneOpeningImage = state.section === 0 && imgs.length === 1
+        && !mathImage && !inlineProse && !img.closest('figure');
+      const illustrationMaxH = mathImage || loneOpeningImage
+        ? maxH
+        : Math.min(maxH, Math.max(48, pageH * 0.42));
+      const fitH = mathImage ? maxH : illustrationMaxH;
+      const fitW = Math.max(1, Math.min(colW, fitH * ratio));
       let hintW = aw != null ? aw : ah != null ? ah * ratio : null;
       // No publisher hint: treat as a block illustration and use the fit box.
       if (hintW == null) hintW = fitW;
@@ -2018,7 +2180,14 @@ function applyImageLayout() {
       if (!vector) {
         // Allow bounded upscaling instead of the old "never enlarge" cutoff,
         // which left small source images tiny on 2x screens.
-        targetW = Math.min(targetW, (nw * upscaleCap) / dpr);
+        if (mathImage) {
+          // Natural CSS size: 1 source pixel = 1 CSS pixel. Never shrink
+          // below that just because the screen is HiDPI (that made formulas
+          // unreadably small). Still cap to the column/fit box.
+          targetW = Math.min(targetW, nw);
+        } else {
+          targetW = Math.min(targetW, (nw * upscaleCap) / dpr);
+        }
       }
       targetW = Math.max(1, snapCss(targetW));
       targetH = Math.max(1, snapCss(targetW / ratio));
@@ -2028,7 +2197,16 @@ function applyImageLayout() {
     img.dataset.ulyDisplayW = String(Math.round(targetW));
     img.dataset.ulyDisplayH = String(Math.round(targetH));
     // Device-pixel width requested from the worker (0 = original bytes, e.g. SVG).
-    img.dataset.ulyDisplayPx = vector ? '0' : String(Math.max(1, Math.round(targetW * dpr)));
+    // For math images request at most the source-native bitmap (never upscale
+    // a low-res formula GIF/PNG into a blurry derivative). When the formula is
+    // shrunk to fit the column, request the display-device width capped to source.
+    if (vector) {
+      img.dataset.ulyDisplayPx = '0';
+    } else if (mathImage) {
+      img.dataset.ulyDisplayPx = String(Math.max(1, Math.min(Math.round(nw), Math.round(targetW * dpr))));
+    } else {
+      img.dataset.ulyDisplayPx = String(Math.max(1, Math.round(targetW * dpr)));
+    }
   }
   // Embedded raster/vector images inside preserved inline SVG (<image>).
   for (const el of flow.querySelectorAll('image[data-uly-res]')) {
@@ -2059,6 +2237,165 @@ function measurePages() {
 
 function isFixedMultiPage() {
   return Boolean(state.fixedPageLayout && state.fixedPageLayout.pageCount > 1);
+}
+
+const VISUAL_MEDIA_SELECTOR = 'img, svg, video, canvas, iframe, object, embed';
+
+function isMeaningfulText(text) {
+  return typeof text === 'string' && /[^\s\u200b\u200c\u200d\ufeff]/u.test(text);
+}
+
+/* Scan rendered content inside root. Every visible line of text and every
+   media box reports its client rect(s) to markRect (if given). Returns true
+   when at least one visible box exists. */
+function scanVisualContent(root, markRect) {
+  if (!root) return false;
+  let found = false;
+  const report = (rect) => {
+    if (!rect || !(rect.width > 0.5) || !(rect.height > 0.5)) return;
+    found = true;
+    if (markRect) markRect(rect);
+  };
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  let node;
+  while ((node = walker.nextNode())) {
+    if (!isMeaningfulText(node.data)) continue;
+    const parent = node.parentElement;
+    if (parent && parent.closest && parent.closest('script, style, noscript, template')) continue;
+    if (parent && typeof parent.checkVisibility === 'function'
+        && !parent.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true, visibilityProperty: true })) continue;
+    range.selectNodeContents(node);
+    const rects = range.getClientRects();
+    for (let i = 0; i < rects.length; i++) report(rects[i]);
+  }
+  for (const el of root.querySelectorAll(VISUAL_MEDIA_SELECTOR)) {
+    if (!el.isConnected) continue;
+    if (el.classList && el.classList.contains('ul-img-failed')) continue;
+    const svgRoot = el.closest ? el.closest('svg') : null;
+    if (svgRoot && el !== svgRoot) continue;
+    if (typeof el.checkVisibility === 'function'
+        && !el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true, visibilityProperty: true })) continue;
+    report(el.getBoundingClientRect());
+  }
+  return found;
+}
+
+/* Which paginated columns/sheets contain visible content. Reflowable content
+   is sliced into horizontal columns by WebKit's multicol engine; a blank
+   column can appear at a forced break or as pagination overshoot. */
+function computePageOccupancy(rawPages) {
+  const count = Math.max(1, rawPages || 1);
+  const occupied = new Array(count).fill(false);
+  const flow = state.flowEl;
+  if (!flow) return occupied;
+  if (state.fixedPageLayout && isFixedMultiPage()) {
+    let index = 0;
+    for (const child of flow.children) {
+      if (!child.classList || !child.classList.contains('ul-fixed-page-canvas')) continue;
+      if (index < occupied.length) occupied[index] = scanVisualContent(child, null);
+      index += 1;
+    }
+    return occupied;
+  }
+  if (state.fixedPageLayout || state.pdfPageLayout) {
+    occupied[0] = scanVisualContent(flow, null);
+    return occupied;
+  }
+  const pageEl = state.pageEl;
+  if (!pageEl) return occupied;
+  const vp = pageEl.getBoundingClientRect();
+  const scrollLeft = pageEl.scrollLeft || 0;
+  const step = state.step > 0 ? state.step : 1;
+  const contentW = Math.max(1, state.contentWidth || step);
+  scanVisualContent(flow, (rect) => {
+    const x0 = rect.left - vp.left + scrollLeft;
+    const x1 = x0 + rect.width;
+    if (x1 <= 0.5) return;
+    const first = Math.max(0, Math.floor(x0 / step));
+    const last = Math.max(first, Math.floor((x1 - 0.5) / step));
+    for (let col = first; col <= last; col++) {
+      const colStart = col * step;
+      if (x1 > colStart + 0.5 && x0 < colStart + contentW - 0.5) {
+        while (occupied.length <= col) occupied.push(false);
+        occupied[col] = true;
+      }
+    }
+  });
+  return occupied;
+}
+
+/* Recompute page count and occupancy for the current section. Trailing blank
+   columns are dropped from the page count; returns false when the entire
+   section has no visible content. */
+function recomputePageLayout() {
+  const rawPages = measurePages();
+  const occupancy = computePageOccupancy(rawPages);
+  let lastContent = -1;
+  for (let i = occupancy.length - 1; i >= 0; i--) {
+    if (occupancy[i]) {
+      lastContent = i;
+      break;
+    }
+  }
+  if (lastContent < 0) {
+    state.pages = 1;
+    state.pageOccupancy = [false];
+    return false;
+  }
+  const pages = Math.max(1, lastContent + 1);
+  occupancy.length = pages;
+  state.pages = pages;
+  state.pageOccupancy = occupancy;
+  return true;
+}
+
+function findContentPage(start, direction) {
+  const occ = state.pageOccupancy || [];
+  if (!occ.some(Boolean)) return -1;
+  const total = Math.min(state.pages, occ.length);
+  const step = direction < 0 ? -1 : 1;
+  for (let p = start; p >= 0 && p < total; p += step) {
+    if (occ[p]) return p;
+  }
+  return -1;
+}
+
+function snapToContentPage(index, direction = 1) {
+  const clamped = Math.max(0, Math.min(state.pages - 1, index));
+  const occ = state.pageOccupancy || [];
+  if (!occ.some(Boolean)) return clamped;
+  const dir = direction < 0 ? -1 : 1;
+  for (let p = clamped; p >= 0 && p < state.pages; p += dir) {
+    if (occ[p]) return p;
+  }
+  for (let p = clamped - dir; p >= 0 && p < state.pages; p -= dir) {
+    if (occ[p]) return p;
+  }
+  return clamped;
+}
+
+/* Pick the next section to try when the current one is entirely blank.
+   Remembers visited blank sections so a book with only empty sections cannot
+   loop forever; if the chosen direction runs out, reverses once. */
+function nextSectionForBlankSkip(section, direction) {
+  const visited = state.blankSkipVisited || (state.blankSkipVisited = new Set());
+  visited.add(section);
+  const total = state.sectionCount || 0;
+  const scan = (dir) => {
+    for (let s = section + dir; s >= 0 && s < total; s += dir) {
+      if (!visited.has(s)) return s;
+    }
+    return -1;
+  };
+  const dir = direction < 0 ? -1 : 1;
+  let candidate = scan(dir);
+  let candidateDir = dir;
+  if (candidate < 0) {
+    candidate = scan(-dir);
+    candidateDir = -dir;
+  }
+  return candidate >= 0 ? { section: candidate, direction: candidateDir } : null;
 }
 
 function fixedPageTransform() {
@@ -2325,7 +2662,11 @@ function updateCurrentFragment() {
 
 function scrollToPage(index, opts = {}) {
   if (!state.currentSectionReady) return;
-  const target = Math.max(0, Math.min(state.pages - 1, index));
+  let target = Math.max(0, Math.min(state.pages - 1, index));
+  if (opts.snapToContent !== false) {
+    const direction = opts.direction || (target >= state.page ? 1 : -1);
+    target = snapToContentPage(target, direction);
+  }
   const changed = target !== state.page;
   state.page = target;
   syncPagePosition();
@@ -2335,19 +2676,22 @@ function scrollToPage(index, opts = {}) {
 
 function relayoutWithAnchor(anchor) {
   if (!state.currentSectionReady) return;
+  const previousPage = state.page;
   resetPdfPrefetch();
   applyMetrics(computeMetrics());
   fitMath(state.flowEl);
   applyImageLayout();
   void state.pageEl.offsetWidth;
-  state.pages = measurePages();
-  let target = Math.min(state.page, state.pages - 1);
+  recomputePageLayout();
+  let target = Math.min(previousPage, state.pages - 1);
   const located = anchor ? locateAnchor(anchor) : null;
   if (located != null) target = located;
-  state.page = Math.max(0, Math.min(state.pages - 1, target));
+  target = Math.max(0, Math.min(state.pages - 1, target));
+  state.page = snapToContentPage(target, target >= previousPage ? 1 : -1);
   syncPagePosition();
   updateIndicator();
   onPageSettled();
+  if (currentTocAnchors().length) scheduleTocPageNumbers();
 }
 
 function onPageSettled() {
@@ -2362,13 +2706,14 @@ function scheduleReportLocation() {
   state.reportTimer = window.setTimeout(() => {
     if (!state.currentSectionReady) return;
     const anchor = captureAnchor(state.page) || { kind: 'start' };
+    const counter = pageCounter();
     send({
       type: 'location_changed',
       generation: state.generation,
       book_id: state.bookId,
       location: { section: state.section, anchor },
-      chapter_page: state.page + 1,
-      chapter_pages: state.pages,
+      chapter_page: counter.current,
+      chapter_pages: counter.total,
     });
     syncTocActive(false);
   }, 120);
@@ -2386,11 +2731,16 @@ function clearFlowForNewBook() {
   state.imageIndex = new Map();
   state.pdfPageLayout = null;
   state.fixedPageLayout = null;
+  state.pageOccupancy = [];
+  state.loadDirection = 0;
+  state.blankSkipVisited = null;
   state.layoutChangePending = false;
   state.pendingLayoutAnchor = null;
   state.resizePending = false;
   state.locationHistory = [];
   state.jumpHintShown = false;
+  cancelTocMeasureJob();
+  tocPageCache = { key: '', result: null };
   window.clearTimeout(state.resizeTimer);
   window.clearTimeout(state.reportTimer);
   window.clearTimeout(state.layoutSettleTimer);
@@ -2400,7 +2750,7 @@ function clearFlowForNewBook() {
     state.flowEl.classList.remove('is-fixed-page');
   }
   if (state.pageEl) state.pageEl.classList.remove('is-fixed-page');
-  if (state.publisherStyle) state.publisherStyle.textContent = '';
+  if (state.publisherStyle) state.publisherStyle.textContent = publisherStylesheet('');
 }
 
 // ---------------------------------------------------------------------------
@@ -2756,6 +3106,9 @@ async function onBookOpened(msg) {
   state.fixedPageLayout = null;
   state.page = 0;
   state.pages = 1;
+  state.pageOccupancy = [];
+  state.loadDirection = 1;
+  state.blankSkipVisited = new Set();
   if (msg.settings) {
     state.settings = mergeSettings(msg.settings);
     syncSettingsControls();
@@ -2851,14 +3204,412 @@ function onBookClosed() {
   showMainPage();
 }
 
+let tocMeasureHost = null;
+let tocMeasureShadow = null;
+let tocMeasurePage = null;
+let tocMeasureFlow = null;
+let tocMeasurePubStyle = null;
+let tocMeasureReady = null;
+let tocMeasureJob = null;
+let tocPageCache = { key: '', result: null };
+
+const TOC_INLINE_TAGS = new Set([
+  'A', 'ABBR', 'B', 'BDI', 'BDO', 'BIG', 'CITE', 'CODE', 'DATA', 'DEL', 'DFN',
+  'EM', 'FONT', 'I', 'INS', 'KBD', 'LABEL', 'MARK', 'Q', 'RB', 'RP', 'RT',
+  'RTC', 'RUBY', 'S', 'SAMP', 'SMALL', 'SPAN', 'STRIKE', 'STRONG', 'SUB',
+  'SUP', 'TIME', 'TT', 'U', 'VAR', 'WBR',
+]);
+
+/* A body-text TOC entry is a standalone block-level link, not a link embedded
+   in a sentence, a footnote marker, or a backlink. */
+function anchorLooksLikeTocEntry(a, root) {
+  if (!a || !a.matches) return false;
+  if (a.matches('[data-epub-type~="noteref"], [data-role~="doc-noteref"], [data-role~="doc-backlink"], .duokan-footnote')) return false;
+  if (a.closest('sup, sub')) return false;
+  if (a.querySelector('img[data-uly-note-ref]')) return false;
+  let block = a.parentElement;
+  let pathChild = a;
+  while (block && block !== root && TOC_INLINE_TAGS.has(block.tagName)) {
+    pathChild = block;
+    block = block.parentElement;
+  }
+  if (!block || block === root) return false;
+  for (const node of block.childNodes) {
+    if (node === pathChild) continue;
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (isMeaningfulText(node.nodeValue)) return false;
+      continue;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+    if (node.matches('ol, ul, dl, br, hr, a[data-uly-section]')) continue;
+    if (isMeaningfulText(node.textContent || '')) return false;
+  }
+  return true;
+}
+
+function anchorHasTocCue(a, root) {
+  for (let el = a.parentElement; el && el !== root; el = el.parentElement) {
+    const label = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+    if (/(?:^|[-_\s])(?:toc|contents|catalog|catalogue|mulu)(?:$|[-_\s])|目录/i.test(label)) return true;
+  }
+  return false;
+}
+
+/* Some EPUBs ship a plain body-text TOC (for example calibre's
+   <p class="toc-level"><a>…</a></p> lists) without epub:type="toc" or
+   role="doc-toc". Recognize it when its standalone links closely mirror the
+   publication TOC, while ignoring ordinary chapters full of inline links. */
+function findBodyTocAnchors(root) {
+  const toc = Array.isArray(state.toc) ? state.toc : [];
+  if (!root || !toc.length) return [];
+  const anchors = Array.from(root.querySelectorAll('a[data-uly-section]'));
+  if (anchors.length < 2) return [];
+  const standalone = anchors.filter((a) => anchorLooksLikeTocEntry(a, root));
+  if (standalone.length < 2) return [];
+  if (standalone.length / anchors.length < 0.8) return [];
+  const expected = new Set();
+  const tocSections = new Set();
+  for (const item of toc) {
+    const section = Number(item && item.section);
+    if (!Number.isInteger(section)) continue;
+    tocSections.add(section);
+    expected.add(`${section}|${(item && item.fragment) || ''}`);
+  }
+  if (!tocSections.size) return [];
+  const matched = new Set();
+  let matchedAnchors = 0;
+  let cued = 0;
+  for (const a of standalone) {
+    const section = Number(a.getAttribute('data-uly-section'));
+    if (!Number.isInteger(section) || !tocSections.has(section)) continue;
+    matchedAnchors += 1;
+    matched.add(`${section}|${a.getAttribute('data-uly-fragment') || ''}`);
+    if (anchorHasTocCue(a, root)) cued += 1;
+  }
+  if (matchedAnchors < 2) return [];
+  const coverage = expected.size ? matched.size / expected.size : 0;
+  const cuedToc = cued / standalone.length >= 0.8;
+  if (coverage >= 0.5 || cuedToc) return standalone;
+  return [];
+}
+
+function tocAnchorsIn(root) {
+  if (!root) return [];
+  const nav = root.querySelector('nav[data-epub-type~="toc"], nav[data-role="doc-toc"]');
+  if (nav) return Array.from(nav.querySelectorAll('a[data-uly-section]'));
+  return findBodyTocAnchors(root);
+}
+
+function currentTocAnchors() {
+  return tocAnchorsIn(state.flowEl);
+}
+
+function decorateTocLinks(anchors) {
+  if (!anchors) return;
+  for (const a of anchors) {
+    a.classList.add('ul-toc-entry');
+    if (a.querySelector('.ul-toc-page')) continue;
+    const label = document.createElement('span');
+    label.className = 'ul-toc-label';
+    while (a.firstChild) label.appendChild(a.firstChild);
+    const leader = document.createElement('span');
+    leader.className = 'ul-toc-leader';
+    leader.setAttribute('aria-hidden', 'true');
+    const page = document.createElement('span');
+    page.className = 'ul-toc-page';
+    page.setAttribute('aria-hidden', 'true');
+    a.appendChild(label);
+    a.appendChild(leader);
+    a.appendChild(page);
+  }
+}
+
+function tocLayoutKey() {
+  const s = state.settings || {};
+  const o = s.typography_overrides || {};
+  return [
+    state.bookId, state.generation, state.sectionCount,
+    state.theme && state.theme.id,
+    state.contentWidth, state.contentHeight, state.gap, state.step, state.effectiveFontSize,
+    s.font, s.font_size_px, s.line_height, s.paragraph_gap_em, s.letter_spacing_em,
+    s.background, s.color_mode, s.paragraph_indent_em, s.text_align,
+    o.font, o.line_height, o.paragraph_gap, o.paragraph_indent, o.text_align, o.letter_spacing,
+    state.typographyPlan ? JSON.stringify(state.typographyPlan) : '',
+  ].join('|');
+}
+
+function cancelTocMeasureJob() {
+  if (tocMeasureJob) tocMeasureJob.cancelled = true;
+  tocMeasureJob = null;
+}
+
+function ensureTocMeasureShadow() {
+  if (tocMeasureReady) return tocMeasureReady;
+  tocMeasureHost = document.createElement('div');
+  tocMeasureHost.id = 'toc-measure-host';
+  tocMeasureHost.setAttribute('aria-hidden', 'true');
+  tocMeasureHost.style.cssText = 'position:fixed;left:-100000px;top:0;width:1px;height:1px;overflow:visible;pointer-events:none;z-index:-1;';
+  document.body.appendChild(tocMeasureHost);
+  const shadow = tocMeasureHost.attachShadow({ mode: 'open' });
+  tocMeasureShadow = shadow;
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = '/app/css/reader.css';
+  tocMeasurePubStyle = document.createElement('style');
+  tocMeasurePubStyle.id = 'toc-measure-pub';
+  tocMeasurePage = document.createElement('div');
+  tocMeasurePage.className = 'ul-page';
+  tocMeasurePage.id = 'toc-measure-page';
+  tocMeasureFlow = document.createElement('div');
+  tocMeasureFlow.className = 'ul-flow';
+  tocMeasureFlow.id = 'toc-measure-flow';
+  tocMeasurePage.appendChild(tocMeasureFlow);
+  shadow.appendChild(link);
+  shadow.appendChild(tocMeasurePubStyle);
+  shadow.appendChild(tocMeasurePage);
+  tocMeasureReady = new Promise((resolve) => {
+    if (link.sheet) { resolve(); return; }
+    let settled = false;
+    const done = () => { if (!settled) { settled = true; resolve(); } };
+    link.addEventListener('load', done, { once: true });
+    link.addEventListener('error', done, { once: true });
+    window.setTimeout(done, 1500);
+  });
+  return tocMeasureReady;
+}
+
+function applyPlanVarsToElement(el, plan, fontSizePx) {
+  if (!el || !plan) return;
+  const stacks = plan.font_stacks || {};
+  const set = (name, value) => { if (value != null && value !== '') el.style.setProperty(name, value); };
+  if (stacks.latin_cjk) set('--font-serif', stacks.latin_cjk);
+  if (stacks.traditional) set('--font-hant', stacks.traditional);
+  if (stacks.quote) set('--font-kai', stacks.quote);
+  if (stacks.mono) set('--font-mono', stacks.mono);
+  set('--line-height', String(plan.line_height));
+  set('--para-gap', `${plan.paragraph_gap_em}em`);
+  set('--indent', `${plan.paragraph_indent_em}em`);
+  set('--letter-spacing', `${plan.letter_spacing_em || 0}em`);
+  set('--body-align', plan.text_align || 'start');
+  set('--line-break', plan.line_break || 'auto');
+  set('--hyphens', plan.hyphens || 'manual');
+  set('--hanging-punctuation', plan.hanging_punctuation ? 'allow-end' : 'none');
+  if (Number.isFinite(fontSizePx) && fontSizePx > 0) set('--font-size', `${fontSizePx}px`);
+}
+
+function measureImageLayoutApprox(flow, m) {
+  const dpr = window.devicePixelRatio || 1;
+  const em = m.fontSize;
+  const colW = m.contentW;
+  const pageH = m.contentH;
+  for (const img of flow.querySelectorAll('img[data-uly-res]')) {
+    const nw = Number(img.getAttribute('data-uly-nw')) || 600;
+    const nh = Number(img.getAttribute('data-uly-nh')) || 400;
+    const ratio = nw / Math.max(1, nh);
+    const vector = img.getAttribute('data-uly-svg') === '1' || img.getAttribute('data-uly-media') === 'vector';
+    const mathImage = img.getAttribute('data-uly-math') === '1';
+    const maxH = Math.max(48, pageH - 3.7 * em);
+    const fitH = mathImage ? maxH : Math.min(maxH, Math.max(48, pageH * 0.42));
+    const fitW = Math.max(1, Math.min(colW, fitH * ratio));
+    const aw = parseImageHintPx(img.getAttribute('data-uly-aw'), colW);
+    const ah = parseImageHintPx(img.getAttribute('data-uly-ah'), pageH);
+    let hintW = aw != null ? aw : ah != null ? ah * ratio : null;
+    if (hintW == null) hintW = fitW;
+    let targetW = Math.min(hintW, fitW);
+    if (!vector) targetW = Math.min(targetW, (nw * 2) / dpr);
+    targetW = Math.max(1, targetW);
+    const targetH = Math.max(1, targetW / ratio);
+    img.style.setProperty('--uly-w', `${targetW}px`);
+    img.style.setProperty('--uly-h', `${targetH}px`);
+  }
+}
+
+async function measureTocSection(doc, plan, neededFragments) {
+  await ensureTocMeasureShadow();
+  const m = computeMetrics();
+  const page = tocMeasurePage;
+  const flow = tocMeasureFlow;
+  tocMeasurePubStyle.textContent = publisherStylesheet(doc.css || '');
+  flow.className = 'ul-flow';
+  const overrides = (plan && plan.user_overrides) || {};
+  flow.classList.toggle('ul-user-font', Boolean(overrides.font));
+  flow.classList.toggle('ul-user-line-height', Boolean(overrides.line_height));
+  flow.classList.toggle('ul-user-gap', Boolean(overrides.paragraph_gap));
+  flow.classList.toggle('ul-user-indent', Boolean(overrides.paragraph_indent));
+  flow.classList.toggle('ul-user-align', Boolean(overrides.text_align));
+  flow.classList.toggle('ul-user-letter-spacing', Boolean(overrides.letter_spacing));
+  const colorMode = (state.settings && state.settings.color_mode) || 'publisher';
+  flow.classList.toggle('ul-theme-colors', colorMode === 'theme');
+  flow.setAttribute('lang', doc.lang || 'und');
+  flow.setAttribute('dir', doc.dir || 'ltr');
+  applyPlanVarsToElement(flow, plan || state.typographyPlan, m.fontSize);
+  flow.innerHTML = doc.html || '';
+  decorateTocLinks(tocAnchorsIn(flow));
+  for (const a of flow.querySelectorAll('a[data-uly-section]')) a.removeAttribute('href');
+  await ensurePublisherFontsLoaded(doc.css || '');
+  await ensureFontLoaded(state.settings);
+  highlightCodeBlocks(flow);
+  wrapLatinRuns(flow);
+  wrapHeadingKeeps(flow);
+  measureImageLayoutApprox(flow, m);
+  page.style.setProperty('position', 'absolute', 'important');
+  page.style.setProperty('left', '0', 'important');
+  page.style.setProperty('top', '0', 'important');
+  page.style.setProperty('width', `${m.contentW}px`, 'important');
+  page.style.setProperty('height', `${m.contentH}px`, 'important');
+  page.style.setProperty('column-width', `${m.contentW}px`, 'important');
+  page.style.setProperty('column-count', 'auto', 'important');
+  page.style.setProperty('column-gap', `${m.gap}px`, 'important');
+  page.style.setProperty('overflow', 'visible', 'important');
+  flow.style.removeProperty('width');
+  flow.style.setProperty('height', `${m.contentH}px`, 'important');
+  void page.offsetWidth;
+  const step = m.step > 0 ? m.step : 1;
+  const pageRect = page.getBoundingClientRect();
+  const contentW = Math.max(1, m.contentW || step);
+  const occupied = [];
+  scanVisualContent(flow, (rect) => {
+    const x0 = rect.left - pageRect.left + (page.scrollLeft || 0);
+    const x1 = x0 + rect.width;
+    if (x1 <= 0.5) return;
+    const first = Math.max(0, Math.floor(x0 / step));
+    const last = Math.max(first, Math.floor((x1 - 0.5) / step));
+    for (let col = first; col <= last; col++) {
+      const colStart = col * step;
+      if (x1 > colStart + 0.5 && x0 < colStart + contentW - 0.5) {
+        while (occupied.length <= col) occupied.push(false);
+        occupied[col] = true;
+      }
+    }
+  });
+  let lastContent = -1;
+  for (let i = occupied.length - 1; i >= 0; i--) {
+    if (occupied[i]) { lastContent = i; break; }
+  }
+  const pages = Math.max(1, lastContent + 1);
+  const positions = {};
+  if (neededFragments && neededFragments.size) {
+    for (const id of neededFragments) {
+      if (!id) continue;
+      let el = null;
+      try { el = flow.querySelector(`#${CSS.escape(id)}`); } catch (_err) { el = null; }
+      if (!el) { positions[id] = 0; continue; }
+      let rect = el.getClientRects && el.getClientRects()[0];
+      if (!rect || !(rect.width > 0.5 || rect.height > 0.5)) rect = el.getBoundingClientRect();
+      const local = Math.floor((rect.left - pageRect.left + (page.scrollLeft || 0)) / step);
+      positions[id] = Math.max(0, Math.min(pages - 1, Number.isFinite(local) ? local : 0));
+    }
+  }
+  return { pages, positions };
+}
+
+function applyTocPageNumbers(result) {
+  const anchors = currentTocAnchors();
+  if (!anchors.length || !result) return;
+  for (const a of anchors) {
+    const section = Number(a.getAttribute('data-uly-section'));
+    const frag = a.getAttribute('data-uly-fragment') || '';
+    const entry = result[section];
+    const pageEl = a.querySelector('.ul-toc-page');
+    if (!pageEl) continue;
+    if (!entry) { pageEl.textContent = ''; continue; }
+    const local = entry.positions[frag] != null ? entry.positions[frag] : 0;
+    pageEl.textContent = String(entry.startPage + local);
+  }
+}
+
+function scheduleTocPageNumbers() {
+  const anchors = currentTocAnchors();
+  if (!anchors.length) return;
+  decorateTocLinks(anchors);
+  const key = tocLayoutKey();
+  if (tocPageCache.key === key && tocPageCache.result) {
+    applyTocPageNumbers(tocPageCache.result);
+    return;
+  }
+  if (tocMeasureJob && tocMeasureJob.key === key) return;
+  cancelTocMeasureJob();
+  if (!state.settings || state.isPdf || state.fixedPageLayout) return;
+  const sectionCount = state.sectionCount || 0;
+  if (sectionCount <= 0 || sectionCount > 200) return;
+  const needed = new Map();
+  for (const a of anchors) {
+    const section = Number(a.getAttribute('data-uly-section'));
+    const frag = a.getAttribute('data-uly-fragment') || '';
+    if (!Number.isInteger(section) || section < 0 || section >= sectionCount) continue;
+    if (!needed.has(section)) needed.set(section, new Set());
+    if (frag) needed.get(section).add(frag);
+  }
+  const job = {
+    key,
+    generation: state.generation,
+    bookId: state.bookId,
+    nextSection: 0,
+    totalPages: 0,
+    result: {},
+    needed,
+    cancelled: false,
+  };
+  tocMeasureJob = job;
+  requestTocMeasureSection(job);
+}
+
+function requestTocMeasureSection(job) {
+  if (!job || job.cancelled) return;
+  if (job.key !== tocLayoutKey()) { cancelTocMeasureJob(); return; }
+  if (job.nextSection >= state.sectionCount) {
+    tocPageCache = { key: job.key, result: job.result };
+    tocMeasureJob = null;
+    applyTocPageNumbers(job.result);
+    return;
+  }
+  send({
+    type: 'load_section',
+    generation: state.generation,
+    book_id: state.bookId,
+    section: job.nextSection,
+    target: null,
+    layout_only: true,
+  });
+}
+
+async function handleTocMeasureSection(msg) {
+  const job = tocMeasureJob;
+  if (!job || job.cancelled) return;
+  if (msg.generation !== job.generation || msg.book_id !== job.bookId) return;
+  if (job.key !== tocLayoutKey()) { cancelTocMeasureJob(); return; }
+  const doc = msg.document;
+  if (!doc || doc.section !== job.nextSection) return;
+  const plan = msg.typography_plan || state.typographyPlan;
+  try {
+    const measured = await measureTocSection(doc, plan, job.needed.get(job.nextSection));
+    if (!tocMeasureJob || tocMeasureJob !== job || job.cancelled) return;
+    const startPage = job.totalPages + 1;
+    job.result[job.nextSection] = { startPage, pages: measured.pages, positions: measured.positions };
+    job.totalPages += measured.pages;
+    job.nextSection += 1;
+    requestTocMeasureSection(job);
+  } catch (_err) {
+    if (tocMeasureJob === job) cancelTocMeasureJob();
+  }
+}
+
 async function onSectionReady(msg) {
   if (msg.generation !== state.generation || msg.book_id !== state.bookId) return;
+  if (msg.layout_only) {
+    await handleTocMeasureSection(msg);
+    return;
+  }
   state.loadingSection = false;
   await renderSection(msg);
 }
 
 function onSectionFailed(msg) {
   if (msg.generation !== state.generation || msg.book_id !== state.bookId) return;
+  if (msg.layout_only) {
+    if (tocMeasureJob) cancelTocMeasureJob();
+    return;
+  }
   state.loadingSection = false;
   updatePrintVisibility();
   const error = msg.error || { message: '这一章节无法显示。', hint: null };
@@ -2893,10 +3644,14 @@ async function renderSection(msg) {
   state.section = doc.section;
   state.currentFragment = null;
   state.currentSectionReady = false;
-  state.publisherStyle.textContent = doc.css || '';
+  state.pageOccupancy = [];
+  state.publisherStyle.textContent = publisherStylesheet(doc.css);
   state.flowEl.setAttribute('lang', doc.lang || 'und');
   state.flowEl.setAttribute('dir', doc.dir || 'ltr');
   state.flowEl.innerHTML = doc.html || '';
+  const tocAnchors = currentTocAnchors();
+  if (tocAnchors.length) decorateTocLinks(tocAnchors);
+  markInlineImages();
   applyTypographyPlan(msg.typography_plan || state.typographyPlan);
   syncSettingsControls();
   for (const img of state.flowEl.querySelectorAll(IMAGE_RES_SELECTOR)) {
@@ -2935,27 +3690,49 @@ async function renderSection(msg) {
   fitMath(state.flowEl);
   applyImageLayout();
   void state.pageEl.offsetWidth;
-  state.pages = measurePages();
+  const hasContent = recomputePageLayout();
+  const direction = state.loadDirection || (target && target.kind === 'end' ? -1 : 1);
+  if (!hasContent) {
+    // A section with no visible content (empty spine item, whitespace-only
+    // markup, broken layout…) should never become a blank page the reader
+    // must flip past: continue to the nearest non-empty section.
+    const next = nextSectionForBlankSkip(state.section, direction);
+    if (next) {
+      loadSection(next.section, next.direction < 0 ? { kind: 'end' } : null, {
+        direction: next.direction,
+        continueSkip: true,
+      });
+      return;
+    }
+  }
   state.currentSectionReady = true;
   updatePrintVisibility();
   state.page = 0;
+  let landingDirection = direction;
 
   if (target) {
     if (target.kind === 'end') {
       state.page = Math.max(0, state.pages - 1);
+      landingDirection = -1;
     } else if (target.kind === 'start') {
       state.page = 0;
+      landingDirection = 1;
     } else {
       const located = locateAnchor(target);
-      if (located != null) state.page = located;
+      if (located != null) {
+        state.page = located;
+        landingDirection = 1;
+      }
     }
   }
   state.page = Math.max(0, Math.min(state.pages - 1, state.page));
+  state.page = snapToContentPage(state.page, landingDirection);
   syncPagePosition();
   updateIndicator();
   onPageSettled();
   hideOverlay();
   if (state.tocOpen) syncTocActive(true);
+  if (tocAnchors.length) scheduleTocPageNumbers();
 }
 
 // ---------------------------------------------------------------------------
@@ -3361,6 +4138,7 @@ function openLightbox(img) {
     }
   }
   const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const mathImage = img.getAttribute('data-uly-math') === '1';
   const figure = img.closest('figure');
   const captionEl = figure ? figure.querySelector('figcaption') : null;
   const caption = (captionEl && captionEl.textContent ? captionEl.textContent.trim() : '') || img.getAttribute('alt') || '';
@@ -3370,10 +4148,13 @@ function openLightbox(img) {
     state.lightboxImg.setAttribute('alt', img.getAttribute('alt') || '');
     // Fit never upscales beyond one source pixel per device pixel; 1:1 shows
     // the source at native device-pixel density inside a scrollable stage.
-    state.lightboxImg.style.setProperty('--uly-lb-max-w', `${(nw / dpr).toFixed(2)}px`);
-    state.lightboxImg.style.setProperty('--uly-lb-max-h', `${(nh / dpr).toFixed(2)}px`);
-    state.lightboxImg.style.setProperty('--uly-lb-actual-w', `${(nw / dpr).toFixed(2)}px`);
-    state.lightboxImg.style.setProperty('--uly-lb-actual-h', `${(nh / dpr).toFixed(2)}px`);
+    // Legacy raster math images are shown at their natural CSS size (1 source
+    // px = 1 CSS px) so they match standalone rendering and stay readable.
+    const fitScale = mathImage ? 1 : (1 / dpr);
+    state.lightboxImg.style.setProperty('--uly-lb-max-w', `${(nw * fitScale).toFixed(2)}px`);
+    state.lightboxImg.style.setProperty('--uly-lb-max-h', `${(nh * fitScale).toFixed(2)}px`);
+    state.lightboxImg.style.setProperty('--uly-lb-actual-w', `${(nw * fitScale).toFixed(2)}px`);
+    state.lightboxImg.style.setProperty('--uly-lb-actual-h', `${(nh * fitScale).toFixed(2)}px`);
     state.lightboxImg.src = src;
     state.lightboxEl.classList.remove('is-actual');
     state.lightboxEl.hidden = false;
@@ -3427,12 +4208,18 @@ function closeLightbox() {
 // Navigation and input
 // ---------------------------------------------------------------------------
 
-function loadSection(section, target) {
+function loadSection(section, target, opts = {}) {
   if (section < 0 || section >= state.sectionCount) return;
   resetPdfPrefetch();
   state.loadingSection = true;
   updatePrintVisibility();
   state.section = section;
+  if (opts.continueSkip) {
+    state.loadDirection = opts.direction || state.loadDirection || 1;
+  } else {
+    state.blankSkipVisited = new Set();
+    state.loadDirection = Number(opts.direction) || (target && target.kind === 'end' ? -1 : 1);
+  }
   send({
     type: 'load_section',
     generation: state.generation,
@@ -3444,19 +4231,21 @@ function loadSection(section, target) {
 
 function prevPage() {
   if (!state.currentSectionReady || state.loadingSection) return;
-  if (state.page > 0) {
-    scrollToPage(state.page - 1);
+  const prev = findContentPage(state.page - 1, -1);
+  if (prev >= 0) {
+    scrollToPage(prev, { direction: -1 });
   } else if (state.section != null && state.section > 0) {
-    loadSection(state.section - 1, { kind: 'end' });
+    loadSection(state.section - 1, { kind: 'end' }, { direction: -1 });
   }
 }
 
 function nextPage() {
   if (!state.currentSectionReady || state.loadingSection) return;
-  if (state.page < state.pages - 1) {
-    scrollToPage(state.page + 1);
+  const next = findContentPage(state.page + 1, 1);
+  if (next >= 0) {
+    scrollToPage(next, { direction: 1 });
   } else if (state.section != null && state.section < state.sectionCount - 1) {
-    loadSection(state.section + 1, null);
+    loadSection(state.section + 1, null, { direction: 1 });
   }
 }
 
@@ -3635,11 +4424,11 @@ window.addEventListener('keydown', (event) => {
       break;
     case 'Home':
       event.preventDefault();
-      if (state.currentSectionReady && state.page !== 0) scrollToPage(0);
+      if (state.currentSectionReady && state.page !== 0) scrollToPage(0, { direction: 1 });
       break;
     case 'End':
       event.preventDefault();
-      if (state.currentSectionReady && state.page !== state.pages - 1) scrollToPage(state.pages - 1);
+      if (state.currentSectionReady && state.page !== state.pages - 1) scrollToPage(state.pages - 1, { direction: -1 });
       break;
     case '-':
     case '_':
@@ -3865,6 +4654,7 @@ if (settingsClose) settingsClose.addEventListener('click', closeSettings);
 if (settingsBackdrop) settingsBackdrop.addEventListener('click', closeSettings);
 if (settingsReset) settingsReset.addEventListener('click', () => queueSettings({ ...DEFAULT_SETTINGS }));
 if (fontSelect) fontSelect.addEventListener('change', () => queueSettings({ font: fontSelect.value }));
+if (colorModeSelect) colorModeSelect.addEventListener('change', () => queueSettings({ color_mode: colorModeSelect.value }));
 if (sizeInput) sizeInput.addEventListener('input', () => queueSettings({ font_size_px: Number(sizeInput.value) }));
 if (lineInput) lineInput.addEventListener('input', () => queueSettings({ line_height: Number(lineInput.value) }));
 if (gapInput) gapInput.addEventListener('input', () => queueSettings({ paragraph_gap_em: Number(gapInput.value) }));
@@ -4059,7 +4849,7 @@ function captureState() {
 function captureGotoPage(page) {
   if (!state.currentSectionReady) return false;
   const target = Math.max(0, Math.min(state.pages - 1, Number(page) || 0));
-  scrollToPage(target, { showIndicator: false });
+  scrollToPage(target, { showIndicator: false, snapToContent: false });
   void state.pageEl.offsetWidth;
   return state.page === target;
 }
